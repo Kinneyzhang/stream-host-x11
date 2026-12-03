@@ -1,0 +1,479 @@
+//! Safe Rust wrapper around the universal Wayland backend (`native/wayland_backend.c`):
+//! - Session negotiation: universal xdg-desktop-portal (GNOME, KDE, Hyprland, Sway) +
+//!   headless GNOME Mutter (zero interactive consent popup)
+//! - Video + separate cursor capture via libpipewire-0.3 -> shared 1-frame `FrameMailbox`
+//! - Input injection via libei-1.0 (absolute pointer, buttons, discrete scroll, evdev keyboard)
+
+use crate::capture::FrameMailbox;
+use crate::x11_backend::{X11Display, hid_to_evdev};
+use std::path::Path;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaylandMode {
+    Auto,
+    Mutter,
+    Portal,
+}
+
+#[cfg(has_wayland)]
+mod imp {
+    use super::*;
+    use crate::capture::CapturedFrame;
+    use crate::creds::sha256;
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use std::time::Instant;
+    use stream_wire::reliable::Envelope;
+
+    const KIND_CURSOR_UPDATE: u16 = 0x0334;
+    const FLAG_NOTIFICATION: u16 = 4;
+
+    #[repr(C)]
+    struct ShWlSession {
+        _opaque: [u8; 0],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ShWlDisplayInfo {
+        name: [c_char; 64],
+        width: u32,
+        height: u32,
+        refresh_num: u32,
+        refresh_den: u32,
+        origin_x: i32,
+        origin_y: i32,
+        primary: c_int,
+    }
+
+    impl Default for ShWlDisplayInfo {
+        fn default() -> Self {
+            Self {
+                name: [0; 64],
+                width: 0,
+                height: 0,
+                refresh_num: 60,
+                refresh_den: 1,
+                origin_x: 0,
+                origin_y: 0,
+                primary: 0,
+            }
+        }
+    }
+
+    type FrameCb = unsafe extern "C" fn(
+        userdata: *mut c_void,
+        bgra: *const u8,
+        width: u32,
+        height: u32,
+        stride: u32,
+        capture_us: u64,
+    );
+
+    type CursorCb = unsafe extern "C" fn(
+        userdata: *mut c_void,
+        src_w: u32,
+        src_h: u32,
+        x: i32,
+        y: i32,
+        has_bitmap: c_int,
+        bmp_w: u32,
+        bmp_h: u32,
+        hot_x: i32,
+        hot_y: i32,
+        bgra: *const u8,
+        bgra_len: usize,
+    );
+
+    unsafe extern "C" {
+        fn sh_wl_is_available(mode: c_int) -> c_int;
+        fn sh_wl_query_displays(
+            mode: c_int,
+            out: *mut ShWlDisplayInfo,
+            max_out: c_int,
+            err_buf: *mut c_char,
+            err_len: usize,
+        ) -> c_int;
+        fn sh_wl_session_open(
+            mode: c_int,
+            connector: *const c_char,
+            token_path: *const c_char,
+            ext_cursor: c_int,
+            target_fps: u32,
+            frame_cb: Option<FrameCb>,
+            cursor_cb: Option<CursorCb>,
+            userdata: *mut c_void,
+            err_buf: *mut c_char,
+            err_len: usize,
+        ) -> *mut ShWlSession;
+        fn sh_wl_input_pointer_abs(sess: *mut ShWlSession, norm_x: u16, norm_y: u16);
+        fn sh_wl_input_button(
+            sess: *mut ShWlSession,
+            norm_x: u16,
+            norm_y: u16,
+            proto_btn: u8,
+            pressed: c_int,
+        );
+        fn sh_wl_input_scroll(
+            sess: *mut ShWlSession,
+            has_pos: c_int,
+            norm_x: u16,
+            norm_y: u16,
+            v120: i16,
+            h120: i16,
+        );
+        fn sh_wl_input_key(sess: *mut ShWlSession, evdev_code: u32, pressed: c_int);
+        fn sh_wl_input_release_all(sess: *mut ShWlSession);
+        fn sh_wl_session_close(sess: *mut ShWlSession);
+    }
+
+    fn mode_to_c(mode: WaylandMode) -> c_int {
+        match mode {
+            WaylandMode::Auto => 0,
+            WaylandMode::Mutter => 1,
+            WaylandMode::Portal => 2,
+        }
+    }
+
+    fn c_buf_to_string(buf: &[c_char]) -> String {
+        let bytes: Vec<u8> = buf.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    struct CallbackContext {
+        mailbox: Arc<FrameMailbox>,
+        cursor_tx: Option<mpsc::Sender<Vec<u8>>>,
+        wire_id: u32,
+        min_frame_interval_us: u64,
+        last_frame_us: std::sync::atomic::AtomicU64,
+        epoch: Instant,
+    }
+
+    unsafe extern "C" fn on_frame(
+        userdata: *mut c_void,
+        bgra: *const u8,
+        width: u32,
+        height: u32,
+        stride: u32,
+        capture_us: u64,
+    ) {
+        if userdata.is_null() || bgra.is_null() || width == 0 || height == 0 {
+            return;
+        }
+        let ctx = unsafe { &*(userdata as *const CallbackContext) };
+        if ctx.min_frame_interval_us > 0 {
+            let now_us = ctx.epoch.elapsed().as_micros() as u64;
+            let prev = ctx.last_frame_us.load(std::sync::atomic::Ordering::Relaxed);
+            if prev != 0 && now_us.saturating_sub(prev) < ctx.min_frame_interval_us {
+                return;
+            }
+            ctx.last_frame_us
+                .store(now_us, std::sync::atomic::Ordering::Relaxed);
+        }
+        let w = width as usize;
+        let h = height as usize;
+        let tight_stride = w * 4;
+        let src_stride = (stride as usize).max(tight_stride);
+        let tight_len = tight_stride * h;
+
+        let mut dst = ctx.mailbox.take_recycle_buf(tight_len);
+        if src_stride == tight_stride {
+            let src = unsafe { std::slice::from_raw_parts(bgra, tight_len) };
+            dst.copy_from_slice(src);
+        } else {
+            let src = unsafe { std::slice::from_raw_parts(bgra, src_stride * h) };
+            for y in 0..h {
+                let s0 = y * src_stride;
+                let d0 = y * tight_stride;
+                dst[d0..d0 + tight_stride].copy_from_slice(&src[s0..s0 + tight_stride]);
+            }
+        }
+
+        ctx.mailbox.publish(CapturedFrame {
+            bgra: dst,
+            width,
+            height,
+            stride: tight_stride,
+            capture_us,
+            captured_at: Instant::now(),
+            force_idr: false,
+        });
+    }
+
+    unsafe extern "C" fn on_cursor(
+        userdata: *mut c_void,
+        src_w: u32,
+        src_h: u32,
+        x: i32,
+        y: i32,
+        has_bitmap: c_int,
+        bmp_w: u32,
+        bmp_h: u32,
+        hot_x: i32,
+        hot_y: i32,
+        bgra: *const u8,
+        bgra_len: usize,
+    ) {
+        if userdata.is_null() {
+            return;
+        }
+        let ctx = unsafe { &*(userdata as *const CallbackContext) };
+        let Some(ref tx) = ctx.cursor_tx else {
+            return;
+        };
+
+        let mut payload = Vec::with_capacity(64);
+        payload.extend_from_slice(&ctx.wire_id.to_be_bytes());
+        payload.extend_from_slice(&src_w.max(1).to_be_bytes());
+        payload.extend_from_slice(&src_h.max(1).to_be_bytes());
+        payload.extend_from_slice(&x.to_be_bytes());
+        payload.extend_from_slice(&y.to_be_bytes());
+
+        if has_bitmap != 0 {
+            let orig_w = (bmp_w as u16).max(1);
+            let orig_h = (bmp_h as u16).max(1);
+            let (dw, dh, bytes) = if !bgra.is_null()
+                && bmp_w > 0
+                && bmp_h > 0
+                && bgra_len >= (bmp_w as usize) * (bmp_h as usize) * 4
+            {
+                let raw = unsafe { std::slice::from_raw_parts(bgra, (bmp_w as usize) * (bmp_h as usize) * 4) };
+                downsample_bgra(raw, bmp_w as usize, bmp_h as usize, 96)
+            } else {
+                (1u16, 1u16, vec![0u8; 4])
+            };
+            payload.extend_from_slice(&orig_w.to_be_bytes());
+            payload.extend_from_slice(&orig_h.to_be_bytes());
+            payload.extend_from_slice(&hot_x.to_be_bytes());
+            payload.extend_from_slice(&hot_y.to_be_bytes());
+            payload.extend_from_slice(&dw.to_be_bytes());
+            payload.extend_from_slice(&dh.to_be_bytes());
+            payload.extend_from_slice(&bytes);
+        }
+
+        let mut frame = Vec::with_capacity(Envelope::SIZE + payload.len());
+        frame.extend_from_slice(
+            &Envelope {
+                kind: KIND_CURSOR_UPDATE,
+                flags: FLAG_NOTIFICATION,
+                payload_len: payload.len() as u32,
+                status: 0,
+                correlation: 0,
+            }
+            .encode(),
+        );
+        frame.extend_from_slice(&payload);
+        let _ = tx.try_send(frame);
+    }
+
+    fn downsample_bgra(src: &[u8], w: usize, h: usize, max_dim: usize) -> (u16, u16, Vec<u8>) {
+        if w <= max_dim && h <= max_dim {
+            return (w as u16, h as u16, src.to_vec());
+        }
+        let (dw, dh) = if w >= h {
+            (max_dim, ((h * max_dim) / w).max(1))
+        } else {
+            (((w * max_dim) / h).max(1), max_dim)
+        };
+        let mut out = Vec::with_capacity(dw * dh * 4);
+        for y in 0..dh {
+            let sy = (y * h) / dh;
+            for x in 0..dw {
+                let sx = (x * w) / dw;
+                let off = (sy * w + sx) * 4;
+                out.extend_from_slice(&src[off..off + 4]);
+            }
+        }
+        (dw as u16, dh as u16, out)
+    }
+
+    pub fn is_available(mode: WaylandMode) -> bool {
+        unsafe { sh_wl_is_available(mode_to_c(mode)) != 0 }
+    }
+
+    pub fn query_displays(mode: WaylandMode, host_id: &[u8; 16]) -> Result<Vec<X11Display>, String> {
+        let mut raw = [ShWlDisplayInfo::default(); 8];
+        let mut err = [0 as c_char; 256];
+        let n = unsafe {
+            sh_wl_query_displays(
+                mode_to_c(mode),
+                raw.as_mut_ptr(),
+                raw.len() as c_int,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if n <= 0 {
+            return Err(c_buf_to_string(&err));
+        }
+        let mut out = Vec::with_capacity(n as usize);
+        for item in &raw[..n as usize] {
+            let name = unsafe { CStr::from_ptr(item.name.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            let mut id_in = Vec::with_capacity(16 + name.len());
+            id_in.extend_from_slice(host_id);
+            id_in.extend_from_slice(name.as_bytes());
+            let id: [u8; 16] = sha256(&id_in)[..16].try_into().unwrap();
+            out.push(X11Display {
+                id,
+                name,
+                width: item.width.max(1),
+                height: item.height.max(1),
+                refresh_num: item.refresh_num.max(1),
+                refresh_den: item.refresh_den.max(1),
+                origin_x: item.origin_x,
+                origin_y: item.origin_y,
+                primary: item.primary != 0,
+            });
+        }
+        out.sort_by_key(|d| d.id);
+        Ok(out)
+    }
+
+    pub struct WaylandSession {
+        raw: *mut ShWlSession,
+        cb_ctx: *mut CallbackContext,
+    }
+
+    unsafe impl Send for WaylandSession {}
+    unsafe impl Sync for WaylandSession {}
+
+    impl WaylandSession {
+        pub fn open(
+            mode: WaylandMode,
+            connector: &str,
+            state_dir: &Path,
+            ext_cursor: bool,
+            target_fps: u32,
+            wire_id: u32,
+            mailbox: Arc<FrameMailbox>,
+            cursor_tx: Option<mpsc::Sender<Vec<u8>>>,
+        ) -> Result<Self, String> {
+            let c_conn = CString::new(connector).map_err(|_| "invalid connector name")?;
+            let token_path = state_dir.join("portal-restore-token");
+            let c_tok = CString::new(token_path.to_string_lossy().as_ref())
+                .map_err(|_| "invalid token path")?;
+
+            // Gate PipeWire delivery when the client negotiated a lower FPS (e.g. 30 fps on WAN)
+            // so 60 Hz monitor damage never sends 2x target bitrate. Allow 2.5 ms jitter margin.
+            let min_frame_interval_us = if target_fps > 0 && target_fps < 55 {
+                (1_000_000u64 / u64::from(target_fps)).saturating_sub(2_500)
+            } else {
+                0
+            };
+            let ctx = Box::into_raw(Box::new(CallbackContext {
+                mailbox,
+                cursor_tx,
+                wire_id,
+                min_frame_interval_us,
+                last_frame_us: std::sync::atomic::AtomicU64::new(0),
+                epoch: Instant::now(),
+            }));
+
+            let mut err = [0 as c_char; 256];
+            let raw = unsafe {
+                sh_wl_session_open(
+                    mode_to_c(mode),
+                    c_conn.as_ptr(),
+                    c_tok.as_ptr(),
+                    if ext_cursor { 1 } else { 0 },
+                    target_fps,
+                    Some(on_frame),
+                    if ext_cursor { Some(on_cursor) } else { None },
+                    ctx as *mut c_void,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            if raw.is_null() {
+                unsafe { drop(Box::from_raw(ctx)) };
+                return Err(c_buf_to_string(&err));
+            }
+            Ok(Self { raw, cb_ctx: ctx })
+        }
+
+        pub fn move_pointer(&self, nx: u16, ny: u16) {
+            unsafe { sh_wl_input_pointer_abs(self.raw, nx, ny) };
+        }
+
+        pub fn pointer_button(&self, nx: u16, ny: u16, proto_btn: u8, pressed: bool) {
+            unsafe { sh_wl_input_button(self.raw, nx, ny, proto_btn, if pressed { 1 } else { 0 }) };
+        }
+
+        pub fn scroll(&self, at: Option<(u16, u16)>, vertical: i16, horizontal: i16) {
+            let (has_pos, nx, ny) = match at {
+                Some((x, y)) => (1, x, y),
+                None => (0, 0, 0),
+            };
+            unsafe { sh_wl_input_scroll(self.raw, has_pos, nx, ny, vertical, horizontal) };
+        }
+
+        pub fn key(&self, usage_page: u16, usage: u16, pressed: bool) {
+            let Some(evdev) = hid_to_evdev(usage_page, usage) else {
+                return;
+            };
+            unsafe { sh_wl_input_key(self.raw, evdev, if pressed { 1 } else { 0 }) };
+        }
+
+        pub fn release_all(&self) {
+            unsafe { sh_wl_input_release_all(self.raw) };
+        }
+    }
+
+    impl Drop for WaylandSession {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                // Stops PipeWire thread loop synchronously before freeing cb_ctx.
+                unsafe { sh_wl_session_close(self.raw) };
+                self.raw = std::ptr::null_mut();
+            }
+            if !self.cb_ctx.is_null() {
+                unsafe { drop(Box::from_raw(self.cb_ctx)) };
+                self.cb_ctx = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(not(has_wayland))]
+mod imp {
+    use super::*;
+
+    pub fn is_available(_mode: WaylandMode) -> bool {
+        false
+    }
+
+    pub fn query_displays(_mode: WaylandMode, _host_id: &[u8; 16]) -> Result<Vec<X11Display>, String> {
+        Err("Wayland backend not compiled in (install libpipewire-0.3-dev, libei-dev, libdbus-1-dev)".into())
+    }
+
+    pub struct WaylandSession;
+
+    impl WaylandSession {
+        #[allow(clippy::too_many_arguments)]
+        pub fn open(
+            _mode: WaylandMode,
+            _connector: &str,
+            _state_dir: &Path,
+            _ext_cursor: bool,
+            _target_fps: u32,
+            _wire_id: u32,
+            _mailbox: Arc<FrameMailbox>,
+            _cursor_tx: Option<mpsc::Sender<Vec<u8>>>,
+        ) -> Result<Self, String> {
+            Err("Wayland backend not compiled in (install libpipewire-0.3-dev, libei-dev, libdbus-1-dev)".into())
+        }
+
+        pub fn move_pointer(&self, _nx: u16, _ny: u16) {}
+        pub fn pointer_button(&self, _nx: u16, _ny: u16, _proto_btn: u8, _pressed: bool) {}
+        pub fn scroll(&self, _at: Option<(u16, u16)>, _vertical: i16, _horizontal: i16) {}
+        pub fn key(&self, _usage_page: u16, _usage: u16, _pressed: bool) {
+            let _ = hid_to_evdev(0, 0);
+        }
+        pub fn release_all(&self) {}
+    }
+}
+
+pub use imp::{WaylandSession, is_available, query_displays};

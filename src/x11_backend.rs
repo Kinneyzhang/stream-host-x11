@@ -344,7 +344,7 @@ impl Drop for X11InputInjector {
 }
 
 /// Exact USB HID Usage Page 0x07 -> Linux evdev code table (matching stream-host/src/eis.rs:477-499).
-fn hid_to_evdev(page: u16, usage: u16) -> Option<u32> {
+pub fn hid_to_evdev(page: u16, usage: u16) -> Option<u32> {
     if page != 0x07 {
         return None;
     }

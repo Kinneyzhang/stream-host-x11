@@ -6,12 +6,15 @@
 //! - Reliable input uni streams (Lane 0x11) + ch 5 pointer motion + ch 8 mic uplink
 
 use crate::audio_pw::{run_audio_sender, run_mic_receiver};
+use crate::capture::FrameMailbox;
 use crate::creds::{
     CREDENTIAL_SCHEME_P256, CredentialStore, SEND_INPUT, format_uuid, sha256, verify_p256_low_s,
 };
 use crate::video_vaapi::{VideoEncoder, VideoStreamSpec, run_video_sender};
+use crate::wayland_backend::{self, WaylandMode, WaylandSession};
 use crate::x11_backend::{
-    X11CursorTracker, X11Display, X11InputInjector, query_displays, set_output_mode,
+    X11CursorTracker, X11Display, X11InputInjector, query_displays as query_x11_displays,
+    set_output_mode,
 };
 use quinn::crypto::rustls::{HandshakeData, QuicServerConfig};
 use quinn::{Connection, Endpoint, ServerConfig, TransportConfig, VarInt};
@@ -20,6 +23,7 @@ use rand::rngs::OsRng;
 use rustls::crypto::ring::default_provider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -87,15 +91,80 @@ const MAX_COMPLETE_DATAGRAM: u16 = 1192;
 const MAX_VIDEO_SHARD: u16 = 1152;
 const MAX_CONTROL_PAYLOAD: usize = 65_536;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayBackend {
+    X11,
+    Wayland(WaylandMode),
+}
+
+impl DisplayBackend {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::X11 => "x11",
+            Self::Wayland(WaylandMode::Auto) => "wayland",
+            Self::Wayland(WaylandMode::Mutter) => "wayland-mutter",
+            Self::Wayland(WaylandMode::Portal) => "wayland-portal",
+        }
+    }
+
+    pub fn is_wayland(self) -> bool {
+        matches!(self, Self::Wayland(_))
+    }
+}
+
 #[derive(Clone)]
 pub struct HostConfig {
     pub bind: SocketAddr,
+    pub backend: DisplayBackend,
     pub display_env: String,
+    pub state_dir: PathBuf,
     pub host_name: String,
     pub fec_pct: u8,
     pub enable_audio: bool,
     pub auto_mode: bool,
     pub encoder: VideoEncoder,
+}
+
+enum InputBackend {
+    X11(X11InputInjector),
+    Wayland(Arc<WaylandSession>),
+}
+
+impl InputBackend {
+    fn move_pointer(&mut self, nx: u16, ny: u16) {
+        match self {
+            Self::X11(inj) => inj.move_pointer(nx, ny),
+            Self::Wayland(sess) => sess.move_pointer(nx, ny),
+        }
+    }
+
+    fn pointer_button(&mut self, nx: u16, ny: u16, proto_button: u8, pressed: bool) {
+        match self {
+            Self::X11(inj) => inj.pointer_button(nx, ny, proto_button, pressed),
+            Self::Wayland(sess) => sess.pointer_button(nx, ny, proto_button, pressed),
+        }
+    }
+
+    fn scroll(&mut self, at: Option<(u16, u16)>, vertical: i16, horizontal: i16) {
+        match self {
+            Self::X11(inj) => inj.scroll(at, vertical, horizontal),
+            Self::Wayland(sess) => sess.scroll(at, vertical, horizontal),
+        }
+    }
+
+    fn key(&mut self, usage_page: u16, usage: u16, pressed: bool) {
+        match self {
+            Self::X11(inj) => inj.key(usage_page, usage, pressed),
+            Self::Wayland(sess) => sess.key(usage_page, usage, pressed),
+        }
+    }
+}
+
+fn query_host_displays(cfg: &HostConfig, host_id: &[u8; 16]) -> Result<Vec<X11Display>, String> {
+    match cfg.backend {
+        DisplayBackend::X11 => query_x11_displays(&cfg.display_env, host_id),
+        DisplayBackend::Wayland(mode) => wayland_backend::query_displays(mode, host_id),
+    }
 }
 
 pub async fn run_server(store: CredentialStore, cfg: HostConfig) -> Result<(), String> {
@@ -135,8 +204,9 @@ pub async fn run_server(store: CredentialStore, cfg: HostConfig) -> Result<(), S
 
     let pin_hex = hex_lower(&store.host_pin());
     eprintln!(
-        "stream-host-x11 listening on udp://{} (display={}, encoder={}, host_id={}, pin={}, fec={}%, audio={})",
+        "stream-host-x11 listening on udp://{} (backend={}, display={}, encoder={}, host_id={}, pin={}, fec={}%, audio={})",
         local_addr,
+        cfg.backend.name(),
         cfg.display_env,
         cfg.encoder.name(),
         format_uuid(&store.host_id()),
@@ -145,14 +215,17 @@ pub async fn run_server(store: CredentialStore, cfg: HostConfig) -> Result<(), S
         cfg.enable_audio,
     );
 
-    if let Ok(displays) = query_displays(&cfg.display_env, &store.host_id()) {
-        for d in &displays {
-            let hz = d.refresh_num as f64 / d.refresh_den.max(1) as f64;
-            eprintln!(
-                "  display {}: {}x{} @ {:.1} Hz origin=({},{}) primary={}",
-                d.name, d.width, d.height, hz, d.origin_x, d.origin_y, d.primary
-            );
+    match query_host_displays(&cfg, &store.host_id()) {
+        Ok(displays) => {
+            for d in &displays {
+                let hz = d.refresh_num as f64 / d.refresh_den.max(1) as f64;
+                eprintln!(
+                    "  display {}: {}x{} @ {:.1} Hz origin=({},{}) primary={}",
+                    d.name, d.width, d.height, hz, d.origin_x, d.origin_y, d.primary
+                );
+            }
         }
+        Err(e) => eprintln!("  warning: initial display query failed: {e}"),
     }
 
     let next_wire = Arc::new(AtomicU32::new(1));
@@ -379,6 +452,7 @@ struct ActiveStream {
     video_task: Option<tokio::task::JoinHandle<()>>,
     audio_task: Option<tokio::task::JoinHandle<()>>,
     cursor_task: Option<tokio::task::JoinHandle<()>>,
+    wayland_session: Option<Arc<WaylandSession>>,
 }
 
 impl ActiveStream {
@@ -392,6 +466,9 @@ impl ActiveStream {
         }
         if let Some(t) = self.cursor_task.take() {
             t.abort();
+        }
+        if let Some(wl) = self.wayland_session.take() {
+            wl.release_all();
         }
     }
 }
@@ -601,7 +678,7 @@ async fn handle_streaming(
     });
 
     let active_wire = Arc::new(AtomicU32::new(0));
-    let injector: Arc<Mutex<Option<X11InputInjector>>> = Arc::new(Mutex::new(None));
+    let injector: Arc<Mutex<Option<InputBackend>>> = Arc::new(Mutex::new(None));
 
     // Optional microphone playback task
     let (mic_tx, mic_rx) = mpsc::channel::<Vec<u8>>(64);
@@ -700,7 +777,7 @@ async fn handle_streaming(
 
     let mut catalog_rev: u64 = 1;
     let mut cached_displays: Vec<X11Display> =
-        query_displays(&cfg.display_env, &host_id).unwrap_or_default();
+        query_host_displays(&cfg, &host_id).unwrap_or_default();
     let mut ext_cursor_enabled = false;
     let mut active_stream: Option<ActiveStream> = None;
     let mut pending_rep: Option<PendingReplacement> = None;
@@ -753,7 +830,7 @@ async fn handle_streaming(
                 };
                 ext_cursor_enabled = (selected_ext & EXT_CURSOR) != 0;
 
-                if let Ok(fresh) = query_displays(&cfg.display_env, &host_id) {
+                if let Ok(fresh) = query_host_displays(&cfg, &host_id) {
                     if !displays_equal(&cached_displays, &fresh) {
                         catalog_rev += 1;
                         cached_displays = fresh;
@@ -783,6 +860,9 @@ async fn handle_streaming(
             KIND_START => match parse_start_request(&payload, &cached_displays, &cfg, ext_cursor_enabled) {
                 Ok(mut spec) => {
                     // Cleanly stop any prior stream on this connection if client re-starts.
+                    if let Ok(mut guard) = injector.lock() {
+                        *guard = None;
+                    }
                     if let Some(mut old) = active_stream.take() {
                         old.shutdown();
                     }
@@ -800,6 +880,7 @@ async fn handle_streaming(
                         video_task: None,
                         audio_task: None,
                         cursor_task: None,
+                        wayland_session: None,
                     });
                     active_wire.store(wire_id, Ordering::Release);
                     wrap_envelope(KIND_START, FLAG_RESPONSE_OK, STATUS_OK, env.correlation, &body)
@@ -849,7 +930,8 @@ async fn handle_streaming(
                                 &ctrl_tx,
                                 &injector,
                                 can_send_input,
-                            );
+                            )
+                            .await;
                             eprintln!(
                                 "[{remote}] streaming started wire={} {}x{}@{}fps {}kbps codec={} src={}x{} cursor={}",
                                 stream.wire_id,
@@ -965,6 +1047,9 @@ async fn handle_streaming(
                                 &[],
                             )
                         } else {
+                            if let Ok(mut guard) = injector.lock() {
+                                *guard = None;
+                            }
                             if let Some(mut old) = active_stream.take() {
                                 old.shutdown();
                             }
@@ -979,6 +1064,7 @@ async fn handle_streaming(
                                 video_task: None,
                                 audio_task: None,
                                 cursor_task: None,
+                                wayland_session: None,
                             };
                             active_wire.store(succ_wire, Ordering::Release);
 
@@ -1008,7 +1094,8 @@ async fn handle_streaming(
                                 &ctrl_tx,
                                 &injector,
                                 can_send_input,
-                            );
+                            )
+                            .await;
                             eprintln!(
                                 "[{remote}] seamless switch -> wire={} {}x{}@{}fps {}kbps src={}x{}",
                                 next_stream.wire_id,
@@ -1157,10 +1244,10 @@ async fn maybe_apply_display_mode(
     saved_mode: &mut Option<(String, u32, u32)>,
     cached_displays: &mut Vec<X11Display>,
 ) {
-    if !cfg.auto_mode {
+    if !cfg.auto_mode || cfg.backend.is_wayland() {
         return;
     }
-    if let Ok(fresh) = query_displays(&cfg.display_env, host_id) {
+    if let Ok(fresh) = query_host_displays(cfg, host_id) {
         *cached_displays = fresh;
         if let Some(d) = cached_displays.iter().find(|d| d.id == spec.display.id) {
             spec.display = d.clone();
@@ -1180,7 +1267,7 @@ async fn maybe_apply_display_mode(
     }
     if set_output_mode(&cfg.display_env, &spec.display.name, target_w, target_h) {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        if let Ok(fresh) = query_displays(&cfg.display_env, host_id) {
+        if let Ok(fresh) = query_host_displays(cfg, host_id) {
             *cached_displays = fresh;
             if let Some(d) = cached_displays.iter().find(|d| d.id == spec.display.id) {
                 spec.display = d.clone();
@@ -1189,32 +1276,113 @@ async fn maybe_apply_display_mode(
     }
 }
 
-fn launch_stream_tasks(
+async fn launch_stream_tasks(
     stream: &mut ActiveStream,
     conn: &Connection,
     cfg: &HostConfig,
     ext_cursor_enabled: bool,
     ctrl_tx: &mpsc::Sender<Vec<u8>>,
-    injector: &Arc<Mutex<Option<X11InputInjector>>>,
+    injector: &Arc<Mutex<Option<InputBackend>>>,
     can_send_input: bool,
 ) {
-    if can_send_input {
-        match X11InputInjector::connect(&cfg.display_env, &stream.spec.display) {
-            Ok(inj) => {
-                if let Ok(mut guard) = injector.lock() {
-                    *guard = Some(inj);
+    match cfg.backend {
+        DisplayBackend::Wayland(wl_mode) => {
+            let mailbox = FrameMailbox::new();
+            let connector = stream.spec.display.name.clone();
+            let state_dir = cfg.state_dir.clone();
+            let fps = stream.spec.fps;
+            let wire_id = stream.wire_id;
+            let mb_clone = mailbox.clone();
+            let cursor_tx = if ext_cursor_enabled {
+                Some(ctrl_tx.clone())
+            } else {
+                None
+            };
+            let opened = tokio::task::spawn_blocking(move || {
+                WaylandSession::open(
+                    wl_mode,
+                    &connector,
+                    &state_dir,
+                    ext_cursor_enabled,
+                    fps,
+                    wire_id,
+                    mb_clone,
+                    cursor_tx,
+                )
+            })
+            .await;
+
+            match opened {
+                Ok(Ok(session)) => {
+                    let sess = Arc::new(session);
+                    if can_send_input {
+                        if let Ok(mut guard) = injector.lock() {
+                            *guard = Some(InputBackend::Wayland(sess.clone()));
+                        }
+                    }
+                    stream.wayland_session = Some(sess);
+                    stream.video_task = Some(tokio::spawn(run_video_sender(
+                        conn.clone(),
+                        stream.spec.clone(),
+                        stream.stop.clone(),
+                        stream.idr_notify.clone(),
+                        Some(mailbox),
+                    )));
+                }
+                Ok(Err(e)) => {
+                    eprintln!("Wayland session open failed: {e}");
+                }
+                Err(e) => {
+                    eprintln!("Wayland session open join error: {e}");
                 }
             }
-            Err(e) => eprintln!("XTest injector unavailable: {e}"),
+        }
+        DisplayBackend::X11 => {
+            if can_send_input {
+                match X11InputInjector::connect(&cfg.display_env, &stream.spec.display) {
+                    Ok(inj) => {
+                        if let Ok(mut guard) = injector.lock() {
+                            *guard = Some(InputBackend::X11(inj));
+                        }
+                    }
+                    Err(e) => eprintln!("XTest injector unavailable: {e}"),
+                }
+            }
+
+            stream.video_task = Some(tokio::spawn(run_video_sender(
+                conn.clone(),
+                stream.spec.clone(),
+                stream.stop.clone(),
+                stream.idr_notify.clone(),
+                None,
+            )));
+
+            if ext_cursor_enabled {
+                let display_env = cfg.display_env.clone();
+                let display = stream.spec.display.clone();
+                let wire_id = stream.wire_id;
+                let stop = stream.stop.clone();
+                let tx = ctrl_tx.clone();
+                stream.cursor_task = Some(tokio::spawn(async move {
+                    let Ok(mut tracker) = X11CursorTracker::connect(&display_env, &display) else {
+                        return;
+                    };
+                    let mut ticker = tokio::time::interval(Duration::from_millis(33));
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    while !stop.load(Ordering::Acquire) {
+                        ticker.tick().await;
+                        if let Some(payload) = tracker.poll_update(wire_id) {
+                            let frame =
+                                wrap_envelope(KIND_CURSOR_UPDATE, FLAG_NOTIFICATION, 0, 0, &payload);
+                            if tx.try_send(frame).is_err() && tx.is_closed() {
+                                break;
+                            }
+                        }
+                    }
+                }));
+            }
         }
     }
-
-    stream.video_task = Some(tokio::spawn(run_video_sender(
-        conn.clone(),
-        stream.spec.clone(),
-        stream.stop.clone(),
-        stream.idr_notify.clone(),
-    )));
 
     if cfg.enable_audio {
         stream.audio_task = Some(tokio::spawn(run_audio_sender(
@@ -1223,33 +1391,9 @@ fn launch_stream_tasks(
             stream.stop.clone(),
         )));
     }
-
-    if ext_cursor_enabled {
-        let display_env = cfg.display_env.clone();
-        let display = stream.spec.display.clone();
-        let wire_id = stream.wire_id;
-        let stop = stream.stop.clone();
-        let tx = ctrl_tx.clone();
-        stream.cursor_task = Some(tokio::spawn(async move {
-            let Ok(mut tracker) = X11CursorTracker::connect(&display_env, &display) else {
-                return;
-            };
-            let mut ticker = tokio::time::interval(Duration::from_millis(33));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            while !stop.load(Ordering::Acquire) {
-                ticker.tick().await;
-                if let Some(payload) = tracker.poll_update(wire_id) {
-                    let frame = wrap_envelope(KIND_CURSOR_UPDATE, FLAG_NOTIFICATION, 0, 0, &payload);
-                    if tx.try_send(frame).is_err() && tx.is_closed() {
-                        break;
-                    }
-                }
-            }
-        }));
-    }
 }
 
-fn apply_reliable_edge(inj: &mut X11InputInjector, edge: Edge) {
+fn apply_reliable_edge(inj: &mut InputBackend, edge: Edge) {
     match edge {
         Edge::Key {
             page,

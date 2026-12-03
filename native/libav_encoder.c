@@ -22,8 +22,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
-#define SH_SWS_THREADS 4
+#define SH_SWS_MAX_THREADS 8
+
+static int default_sws_threads(void) {
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    int t = (ncpu > 0) ? (int)(ncpu / 2) : 4;
+    if (t < 2) t = 2;
+    if (t > SH_SWS_MAX_THREADS) t = SH_SWS_MAX_THREADS;
+    return t;
+}
 
 static uint64_t monotonic_us(void) {
     struct timespec ts;
@@ -44,10 +53,12 @@ static void set_err(char *buf, size_t len, const char *msg, int av_err) {
 
 typedef struct sh_sws_pool {
     int count;
-    int y0[SH_SWS_THREADS];
-    int h[SH_SWS_THREADS];
-    struct SwsContext *ctx[SH_SWS_THREADS];
-    pthread_t workers[SH_SWS_THREADS - 1];
+    int src_y0[SH_SWS_MAX_THREADS];
+    int src_h[SH_SWS_MAX_THREADS];
+    int dst_y0[SH_SWS_MAX_THREADS];
+    int dst_h[SH_SWS_MAX_THREADS];
+    struct SwsContext *ctx[SH_SWS_MAX_THREADS];
+    pthread_t workers[SH_SWS_MAX_THREADS - 1];
     pthread_mutex_t mu;
     pthread_cond_t cv_start;
     pthread_cond_t cv_done;
@@ -66,22 +77,23 @@ typedef struct sh_sws_worker_arg {
 } sh_sws_worker_arg;
 
 static void run_sws_strip(sh_sws_pool *pool, int idx) {
-    int y0 = pool->y0[idx];
-    int h = pool->h[idx];
-    if (h <= 0 || !pool->ctx[idx]) return;
-    const uint8_t *src_slices[1] = { pool->cur_bgra + (size_t)y0 * (size_t)pool->cur_stride };
+    int sy0 = pool->src_y0[idx];
+    int sh = pool->src_h[idx];
+    int dy0 = pool->dst_y0[idx];
+    if (sh <= 0 || !pool->ctx[idx]) return;
+    const uint8_t *src_slices[1] = { pool->cur_bgra + (size_t)sy0 * (size_t)pool->cur_stride };
     int src_strides[1] = { pool->cur_stride };
     uint8_t *dst_slices[4] = { NULL, NULL, NULL, NULL };
     int dst_strides[4] = { 0, 0, 0, 0 };
-    dst_slices[0] = pool->cur_dst->data[0] + (size_t)y0 * (size_t)pool->cur_dst->linesize[0];
+    dst_slices[0] = pool->cur_dst->data[0] + (size_t)dy0 * (size_t)pool->cur_dst->linesize[0];
     dst_strides[0] = pool->cur_dst->linesize[0];
-    dst_slices[1] = pool->cur_dst->data[1] + (size_t)(y0 / 2) * (size_t)pool->cur_dst->linesize[1];
+    dst_slices[1] = pool->cur_dst->data[1] + (size_t)(dy0 / 2) * (size_t)pool->cur_dst->linesize[1];
     dst_strides[1] = pool->cur_dst->linesize[1];
     if (pool->is_yuv420p) {
-        dst_slices[2] = pool->cur_dst->data[2] + (size_t)(y0 / 2) * (size_t)pool->cur_dst->linesize[2];
+        dst_slices[2] = pool->cur_dst->data[2] + (size_t)(dy0 / 2) * (size_t)pool->cur_dst->linesize[2];
         dst_strides[2] = pool->cur_dst->linesize[2];
     }
-    sws_scale(pool->ctx[idx], src_slices, src_strides, 0, h, dst_slices, dst_strides);
+    sws_scale(pool->ctx[idx], src_slices, src_strides, 0, sh, dst_slices, dst_strides);
 }
 
 static void *sws_worker_main(void *arg) {
@@ -128,33 +140,53 @@ static void sws_pool_destroy(sh_sws_pool *pool) {
         pthread_cond_destroy(&pool->cv_start);
         pthread_cond_destroy(&pool->cv_done);
     }
-    for (int i = 0; i < SH_SWS_THREADS; i++) {
+    for (int i = 0; i < SH_SWS_MAX_THREADS; i++) {
         if (pool->ctx[i]) sws_freeContext(pool->ctx[i]);
     }
     free(pool);
 }
 
-static sh_sws_pool *sws_pool_create(int width, int height, enum AVPixelFormat dst_fmt) {
+static sh_sws_pool *sws_pool_create(
+    int src_w,
+    int src_h,
+    int dst_w,
+    int dst_h,
+    enum AVPixelFormat dst_fmt
+) {
     sh_sws_pool *pool = (sh_sws_pool *)calloc(1, sizeof(sh_sws_pool));
     if (!pool) return NULL;
-    pool->count = SH_SWS_THREADS;
+    int nthreads = default_sws_threads();
+    pool->count = nthreads;
     pool->is_yuv420p = (dst_fmt == AV_PIX_FMT_YUV420P) ? 1 : 0;
 
-    int strip_h = (height / SH_SWS_THREADS) & ~1;
-    if (strip_h < 16) {
+    int dst_strip = (dst_h / nthreads) & ~1;
+    if (dst_strip < 16 || src_h < nthreads * 16) {
         free(pool);
         return NULL;
     }
+    int is_native = (src_w == dst_w && src_h == dst_h);
+    int flags = is_native ? SWS_FAST_BILINEAR : SWS_BILINEAR;
     const int *tbl = sws_getCoefficients(SWS_CS_ITU709);
-    int cur_y = 0;
-    for (int i = 0; i < SH_SWS_THREADS; i++) {
-        int h = (i == SH_SWS_THREADS - 1) ? (height - cur_y) : strip_h;
-        pool->y0[i] = cur_y;
-        pool->h[i] = h;
+    int cur_dy = 0;
+    int cur_sy = 0;
+    for (int i = 0; i < nthreads; i++) {
+        int dh = (i == nthreads - 1) ? (dst_h - cur_dy) : dst_strip;
+        int next_dy = cur_dy + dh;
+        int next_sy = (i == nthreads - 1) ? src_h : ((int)(((int64_t)next_dy * src_h) / dst_h) & ~1);
+        int sh = next_sy - cur_sy;
+        if (sh < 2) {
+            pool->count = 0;
+            sws_pool_destroy(pool);
+            return NULL;
+        }
+        pool->src_y0[i] = cur_sy;
+        pool->src_h[i] = sh;
+        pool->dst_y0[i] = cur_dy;
+        pool->dst_h[i] = dh;
         pool->ctx[i] = sws_getContext(
-            width, h, AV_PIX_FMT_BGR0,
-            width, h, dst_fmt,
-            SWS_FAST_BILINEAR, NULL, NULL, NULL
+            src_w, sh, AV_PIX_FMT_BGR0,
+            dst_w, dh, dst_fmt,
+            flags, NULL, NULL, NULL
         );
         if (!pool->ctx[i]) {
             pool->count = 0;
@@ -162,13 +194,14 @@ static sh_sws_pool *sws_pool_create(int width, int height, enum AVPixelFormat ds
             return NULL;
         }
         sws_setColorspaceDetails(pool->ctx[i], tbl, 1, tbl, 0, 0, 1 << 16, 1 << 16);
-        cur_y += h;
+        cur_dy = next_dy;
+        cur_sy = next_sy;
     }
 
     pthread_mutex_init(&pool->mu, NULL);
     pthread_cond_init(&pool->cv_start, NULL);
     pthread_cond_init(&pool->cv_done, NULL);
-    for (int i = 1; i < SH_SWS_THREADS; i++) {
+    for (int i = 1; i < nthreads; i++) {
         sh_sws_worker_arg *wa = (sh_sws_worker_arg *)malloc(sizeof(sh_sws_worker_arg));
         wa->pool = pool;
         wa->idx = i;
@@ -426,10 +459,17 @@ static int open_codec_context(sh_encoder *enc, int backend, int bitrate_kbps, ch
 
         av_dict_set(&opts, "preset", "p4", 0);
         av_dict_set(&opts, "tune", "ull", 0);
-        av_dict_set(&opts, "rc", "cbr", 0);
-        av_dict_set(&opts, "cbr", "1", 0);
-        av_dict_set(&opts, "multipass", "qres", 0);
-        av_dict_set(&opts, "ldkfs", "2", 0);
+        if (bitrate_kbps <= 4000) {
+            av_dict_set(&opts, "rc", "cbr", 0);
+            av_dict_set(&opts, "cbr", "1", 0);
+            av_dict_set(&opts, "multipass", "qres", 0);
+            av_dict_set(&opts, "ldkfs", "2", 0);
+        } else {
+            // High-bitrate LAN: VBR capped at target bitrate avoids CBR filler padding on static screens
+            // and runs single-pass ultra-low-latency (~2 ms on GB10) for effortless 60 fps.
+            av_dict_set(&opts, "rc", "vbr", 0);
+            av_dict_set(&opts, "multipass", "disabled", 0);
+        }
         av_dict_set(&opts, "rc-lookahead", "0", 0);
         av_dict_set(&opts, "zerolatency", "1", 0);
         av_dict_set(&opts, "delay", "0", 0);
@@ -540,9 +580,11 @@ static int setup_sw_pipeline(sh_encoder *enc, char *err_buf, size_t err_len) {
         enc->sws_pool = NULL;
     }
     int is_native = (enc->cfg.src_width == enc->cfg.out_width && enc->cfg.src_height == enc->cfg.out_height);
-    if (is_native) {
-        enc->sws_pool = sws_pool_create(enc->cfg.out_width, enc->cfg.out_height, sw_fmt);
-    }
+    enc->sws_pool = sws_pool_create(
+        enc->cfg.src_width, enc->cfg.src_height,
+        enc->cfg.out_width, enc->cfg.out_height,
+        sw_fmt
+    );
     if (!enc->sws_pool) {
         int sws_flags = is_native ? SWS_FAST_BILINEAR : SWS_BILINEAR;
         enc->sws = sws_getContext(

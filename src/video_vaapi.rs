@@ -84,13 +84,17 @@ impl Drop for StopOnDrop {
 }
 
 /// Runs the in-process capture -> 1-frame mailbox -> hardware encode -> QUIC datagram pipeline.
+/// When `external_mailbox` is `Some` (e.g., Wayland PipeWire event-driven capture), frames arrive
+/// from that mailbox directly without spawning an X11 MIT-SHM polling thread.
 pub async fn run_video_sender(
     conn: Connection,
     spec: VideoStreamSpec,
     stop: Arc<AtomicBool>,
     idr_notify: Arc<Notify>,
+    external_mailbox: Option<Arc<FrameMailbox>>,
 ) {
-    let mailbox = FrameMailbox::new();
+    let event_driven = external_mailbox.is_some();
+    let mailbox = external_mailbox.unwrap_or_else(FrameMailbox::new);
     let _guard = StopOnDrop {
         stop: stop.clone(),
         mailbox: mailbox.clone(),
@@ -116,23 +120,27 @@ pub async fn run_video_sender(
         }
     });
 
-    // Dedicated OS thread for X11 MIT-SHM + XDamage capture -> 1-frame mailbox.
-    let cap_display_env = spec.display_env.clone();
-    let cap_display = spec.display.clone();
-    let cap_fps = spec.fps;
-    let cap_mb = mailbox.clone();
-    let cap_stop = stop.clone();
-    let capture_thread = std::thread::Builder::new()
-        .name(format!("capture-w{}", spec.wire_id))
-        .spawn(move || {
-            run_x11_capture_loop(cap_display_env, cap_display, cap_fps, cap_mb, cap_stop);
-        })
-        .ok();
+    // Spawn X11 MIT-SHM capture thread only when no external (Wayland PipeWire) capture feeds the mailbox.
+    let capture_thread = if !event_driven {
+        let cap_display_env = spec.display_env.clone();
+        let cap_display = spec.display.clone();
+        let cap_fps = spec.fps;
+        let cap_mb = mailbox.clone();
+        let cap_stop = stop.clone();
+        std::thread::Builder::new()
+            .name(format!("capture-w{}", spec.wire_id))
+            .spawn(move || {
+                run_x11_capture_loop(cap_display_env, cap_display, cap_fps, cap_mb, cap_stop);
+            })
+            .ok()
+    } else {
+        None
+    };
 
     let enc_stop = stop.clone();
     let enc_mb = mailbox.clone();
     let _ = tokio::task::spawn_blocking(move || {
-        run_encode_send_loop(conn, spec, enc_mb, enc_stop, idr_requested_flag);
+        run_encode_send_loop(conn, spec, enc_mb, enc_stop, idr_requested_flag, event_driven);
     })
     .await;
 
@@ -150,6 +158,7 @@ fn run_encode_send_loop(
     mailbox: Arc<FrameMailbox>,
     stop: Arc<AtomicBool>,
     idr_requested_flag: Arc<AtomicBool>,
+    event_driven: bool,
 ) {
     let mut packetizer = match VideoPacketizer::new(spec.wire_id, 1, 1, spec.max_shard)
         .and_then(|p| p.with_fec(spec.fec_pct))
@@ -161,11 +170,13 @@ fn run_encode_send_loop(
         }
     };
 
+    let mut cur_src_w = spec.display.width;
+    let mut cur_src_h = spec.display.height;
     let mut encoder = match InProcessEncoder::open(
         spec.encoder,
         spec.codec,
-        spec.display.width,
-        spec.display.height,
+        cur_src_w,
+        cur_src_h,
         spec.width,
         spec.height,
         spec.fps,
@@ -177,7 +188,7 @@ fn run_encode_send_loop(
             return;
         }
     };
-    let active_backend = encoder.active_backend();
+    let mut active_backend = encoder.active_backend();
     let mut bitrate_ctl = BitrateController::new(spec.bitrate_kbps);
 
     // Decouple network datagram pacing onto its own sender thread so encode never stalls on sleep().
@@ -243,18 +254,74 @@ fn run_encode_send_loop(
     let mut stat_bytes: u64 = 0;
     let mut stat_max_bytes: usize = 0;
 
+    // For event-driven PipeWire capture, retain the latest frame so static screens automatically
+    // receive 3 crisp quality-settle frames, 500 ms keepalives, and 0 ms instant IDR recovery.
+    let mut last_cached: Option<(Vec<u8>, u32, u32, usize)> = None;
+    let mut settle_left: u8 = 0;
+    let mut last_encode_at = Instant::now() - Duration::from_secs(10);
+
     while !stop.load(Ordering::Acquire) {
-        let Some(frame) = mailbox.take_blocking(Duration::from_millis(40)) else {
-            continue;
-        };
+        let mut live_frame = mailbox.take_blocking(Duration::from_millis(40));
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let queue_us = frame.captured_at.elapsed().as_micros() as u64;
+
+        let (frame_w, frame_h, frame_stride, capture_us, queue_us, mut force_idr, is_replay) =
+            if let Some(ref f) = live_frame {
+                let q = f.captured_at.elapsed().as_micros() as u64;
+                (f.width, f.height, f.stride, f.capture_us, q, f.force_idr, false)
+            } else if event_driven {
+                let want_idr = idr_requested_flag.load(Ordering::Acquire) || mailbox.has_pending_idr();
+                let want_settle = settle_left > 0 && last_encode_at.elapsed() >= Duration::from_millis(33);
+                let want_keepalive = last_encode_at.elapsed() >= Duration::from_millis(500);
+                if (want_idr || want_settle || want_keepalive) && last_cached.is_some() {
+                    if want_settle {
+                        settle_left = settle_left.saturating_sub(1);
+                    }
+                    let (_, w, h, st) = last_cached.as_ref().unwrap();
+                    (*w, *h, *st, 0, 0, want_idr, true)
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+
+        // Reopen encoder cleanly if Wayland PipeWire stream negotiated different source dimensions.
+        if frame_w > 0 && frame_h > 0 && (frame_w != cur_src_w || frame_h != cur_src_h) {
+            match InProcessEncoder::open(
+                spec.encoder,
+                spec.codec,
+                frame_w,
+                frame_h,
+                spec.width,
+                spec.height,
+                spec.fps,
+                bitrate_ctl.current_kbps(),
+            ) {
+                Ok(new_enc) => {
+                    eprintln!(
+                        "stream wire={} source geometry changed {}x{} -> {}x{}",
+                        spec.wire_id, cur_src_w, cur_src_h, frame_w, frame_h
+                    );
+                    cur_src_w = frame_w;
+                    cur_src_h = frame_h;
+                    active_backend = new_enc.active_backend();
+                    encoder = new_enc;
+                    force_idr = true;
+                }
+                Err(e) => {
+                    eprintln!("reopen encoder for {}x{} failed: {e}", frame_w, frame_h);
+                    if let Some(f) = live_frame.take() {
+                        mailbox.return_buf(f.bgra);
+                    }
+                    continue;
+                }
+            }
+        }
 
         // React immediately to client REQUEST_IDR by stepping down bitrate (if needed) and
         // injecting a 0 ms in-place IDR keyframe on this exact frame.
-        let mut force_idr = frame.force_idr;
         if idr_requested_flag.swap(false, Ordering::AcqRel) {
             force_idr = true;
             if let Some(new_kbps) = bitrate_ctl.on_idr_requested() {
@@ -270,8 +337,26 @@ fn run_encode_send_loop(
             }
         }
 
-        let enc_res = encoder.encode_bgra(&frame.bgra, frame.stride, force_idr);
-        mailbox.return_buf(frame.bgra);
+        let enc_res = if let Some(f) = live_frame.take() {
+            let res = encoder.encode_bgra(&f.bgra, frame_stride, force_idr);
+            if event_driven {
+                settle_left = 3;
+                if let Some((old_buf, _, _, _)) =
+                    last_cached.replace((f.bgra, frame_w, frame_h, frame_stride))
+                {
+                    mailbox.return_buf(old_buf);
+                }
+            } else {
+                mailbox.return_buf(f.bgra);
+            }
+            res
+        } else {
+            let (buf, _, _, _) = last_cached.as_ref().unwrap();
+            encoder.encode_bgra(buf, frame_stride, force_idr)
+        };
+        let _ = is_replay;
+        last_encode_at = Instant::now();
+
         let au = match enc_res {
             Ok(Some(au)) => au,
             Ok(None) => continue,
@@ -307,7 +392,7 @@ fn run_encode_send_loop(
         if is_key {
             stat_idrs += 1;
         }
-        stat_cap_us += frame.capture_us;
+        stat_cap_us += capture_us;
         stat_queue_us += queue_us;
         stat_enc_us += au.encode_us;
         stat_send_us += send_us;

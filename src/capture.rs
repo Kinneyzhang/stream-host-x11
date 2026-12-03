@@ -20,6 +20,8 @@ use x11rb::rust_connection::RustConnection;
 /// One captured BGRA desktop frame handed through the 1-frame mailbox.
 pub struct CapturedFrame {
     pub bgra: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
     pub stride: usize,
     pub capture_us: u64,
     pub captured_at: Instant,
@@ -359,6 +361,8 @@ pub fn run_x11_capture_loop(
         last_emit = Instant::now();
         mailbox.publish(CapturedFrame {
             bgra,
+            width: u32::from(width),
+            height: u32::from(height),
             stride,
             capture_us,
             captured_at: last_emit,

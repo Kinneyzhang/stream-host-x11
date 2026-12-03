@@ -8,14 +8,16 @@ mod creds;
 mod encoder;
 mod server;
 mod video_vaapi;
+mod wayland_backend;
 mod x11_backend;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use creds::{CredentialStore, format_uuid};
-use server::HostConfig;
+use server::{DisplayBackend, HostConfig};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use video_vaapi::VideoEncoder;
+use wayland_backend::WaylandMode;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum EncoderArg {
@@ -25,8 +27,17 @@ enum EncoderArg {
     Software,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum BackendArg {
+    Auto,
+    X11,
+    Wayland,
+    Mutter,
+    Portal,
+}
+
 #[derive(Parser)]
-#[command(name = "stream-host-x11", version, about = "X11 QUIC remote desktop host for 0WD0/stream-* v1 (VA-API / NVENC / x264-x265)")]
+#[command(name = "stream-host-x11", version, about = "Linux X11 + Wayland QUIC remote desktop host for 0WD0/stream-* v1 (VA-API / NVENC / x264-x265)")]
 struct Cli {
     /// Directory storing host identity, TLS cert/key, invitations, and enrolled clients.
     #[arg(long, global = true, default_value = "~/.local/state/stream-host")]
@@ -44,7 +55,12 @@ enum Commands {
         #[arg(long, default_value = "0.0.0.0:47990")]
         bind: SocketAddr,
 
-        /// X11 DISPLAY to capture and inject input into.
+        /// Display & capture backend: auto (Wayland if WAYLAND_DISPLAY is active, else X11),
+        /// x11 (MIT-SHM + XTest), wayland (auto Mutter/Portal), mutter (headless GNOME), portal (universal xdg-desktop-portal).
+        #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
+        backend: BackendArg,
+
+        /// X11 DISPLAY to capture and inject input into (used by --backend x11).
         #[arg(long, default_value = ":0")]
         display: String,
 
@@ -147,6 +163,7 @@ async fn main() {
     match cli.command {
         Commands::Serve {
             bind,
+            backend,
             display,
             name,
             fec,
@@ -160,9 +177,26 @@ async fn main() {
                 EncoderArg::Nvenc => VideoEncoder::Nvenc,
                 EncoderArg::Software => VideoEncoder::Software,
             };
+            let resolved_backend = match backend {
+                BackendArg::X11 => DisplayBackend::X11,
+                BackendArg::Wayland => DisplayBackend::Wayland(WaylandMode::Auto),
+                BackendArg::Mutter => DisplayBackend::Wayland(WaylandMode::Mutter),
+                BackendArg::Portal => DisplayBackend::Wayland(WaylandMode::Portal),
+                BackendArg::Auto => {
+                    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+                        && wayland_backend::is_available(WaylandMode::Auto)
+                    {
+                        DisplayBackend::Wayland(WaylandMode::Auto)
+                    } else {
+                        DisplayBackend::X11
+                    }
+                }
+            };
             let cfg = HostConfig {
                 bind,
+                backend: resolved_backend,
                 display_env: display,
+                state_dir: state_dir.clone(),
                 host_name: name.unwrap_or_else(default_host_name),
                 fec_pct: fec.min(25),
                 enable_audio: !no_audio,
