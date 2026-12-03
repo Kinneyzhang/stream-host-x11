@@ -168,14 +168,17 @@ pub async fn run_video_sender(
                                 let _ = packetizer.update_datagram_limit(live_dgram);
                             }
                             // Smooth out large IDR / scene-change bursts on bandwidth-limited WAN uplinks
-                            // so the home router queue doesn't tail-drop shards and trigger IDR loops.
+                            // without ever sleeping longer than a frame budget (which would back up ffmpeg's pipe).
                             let pace_bytes_per_ms =
                                 ((u64::from(spec.bitrate_kbps.max(1500)) * 1100) / 8000).max(200);
+                            let frame_budget_us = (1_000_000u64 / u64::from(spec.fps.max(1))) * 2 / 3;
                             for (au, is_key) in splitter.push(&read_buf[..n]) {
                                 match packetizer.packetize(au, is_key) {
                                     Ok(packets) => {
                                         let pkts: Vec<Vec<u8>> = packets.collect();
-                                        let pace = pkts.len() > 6 && spec.bitrate_kbps <= 12_000;
+                                        let pace = (is_key || pkts.len() > 12) && spec.bitrate_kbps <= 12_000;
+                                        let max_sleep_us = if is_key { 45_000 } else { frame_budget_us };
+                                        let mut slept_us = 0u64;
                                         let mut batch_bytes = 0u64;
                                         let mut sent_in_batch = 0usize;
                                         for pkt in pkts {
@@ -183,13 +186,15 @@ pub async fn run_video_sender(
                                             if conn.send_datagram(pkt.into()).is_err() {
                                                 break;
                                             }
-                                            if pace {
+                                            if pace && slept_us < max_sleep_us {
                                                 batch_bytes += plen;
                                                 sent_in_batch += 1;
                                                 if sent_in_batch >= 3 {
-                                                    let delay_us = (batch_bytes * 1000) / pace_bytes_per_ms;
+                                                    let raw_us = (batch_bytes * 1000) / pace_bytes_per_ms;
+                                                    let delay_us = raw_us.min(8_000).min(max_sleep_us - slept_us);
                                                     if delay_us >= 500 {
-                                                        tokio::time::sleep(Duration::from_micros(delay_us.min(25_000))).await;
+                                                        tokio::time::sleep(Duration::from_micros(delay_us)).await;
+                                                        slept_us += delay_us;
                                                     }
                                                     batch_bytes = 0;
                                                     sent_in_batch = 0;
@@ -243,6 +248,8 @@ fn spawn_ffmpeg(spec: &VideoStreamSpec) -> std::io::Result<tokio::process::Child
     }
 
     cmd.args([
+        "-fflags",
+        "nobuffer",
         "-f",
         "x11grab",
         "-draw_mouse",
@@ -354,10 +361,10 @@ fn spawn_ffmpeg(spec: &VideoStreamSpec) -> std::io::Result<tokio::process::Child
             } else {
                 "19"
             };
-            cmd.args(["-vf", &vf, "-c:v", spec.encoder.label(spec.codec)]);
+            cmd.args(["-filter_threads", "4", "-vf", &vf, "-c:v", spec.encoder.label(spec.codec)]);
             if is_hevc {
                 let x265 = format!(
-                    "keyint={gop_num}:min-keyint=30:bframes=0:repeat-headers=1:aud=0:log-level=error:vbv-maxrate={}:vbv-bufsize={buf_kbps}",
+                    "keyint={gop_num}:min-keyint=30:bframes=0:frame-threads=1:rc-lookahead=0:pools=6:repeat-headers=1:aud=0:log-level=error:vbv-maxrate={}:vbv-bufsize={buf_kbps}",
                     spec.bitrate_kbps
                 );
                 cmd.args([
@@ -389,7 +396,7 @@ fn spawn_ffmpeg(spec: &VideoStreamSpec) -> std::io::Result<tokio::process::Child
                     "-g",
                     &gop,
                     "-x264-params",
-                    "aud=1:repeat-headers=1:sliced-threads=0",
+                    "aud=1:repeat-headers=1:sliced-threads=1:threads=6:rc-lookahead=0:sync-lookahead=0",
                 ]);
             }
         }
@@ -404,6 +411,8 @@ fn spawn_ffmpeg(spec: &VideoStreamSpec) -> std::io::Result<tokio::process::Child
         "bt709",
         "-color_trc",
         "bt709",
+        "-flush_packets",
+        "1",
         "-f",
         out_fmt,
         "pipe:1",

@@ -1491,14 +1491,21 @@ fn parse_start_request(
     let fps_num = u32::from_be_bytes(r.expect_scalar::<4>(5).map_err(|_| STATUS_INVALID)?);
     let fps_den = u32::from_be_bytes(r.expect_scalar::<4>(6).map_err(|_| STATUS_INVALID)?);
     let bitrate_kbps = u32::from_be_bytes(r.expect_scalar::<4>(7).map_err(|_| STATUS_INVALID)?);
-    let mut selected_codec: Option<u16> = None;
+    let mut offered_codecs: Vec<u16> = Vec::with_capacity(4);
     while r.peek_id() == Some(8) {
         let raw = r.expect_value(8, 1).map_err(|_| STATUS_INVALID)?;
         let c = u16::from_be_bytes(raw.try_into().map_err(|_| STATUS_INVALID)?);
-        if selected_codec.is_none() && (c == CODEC_H264 || c == CODEC_HEVC) {
-            selected_codec = Some(c);
+        if (c == CODEC_H264 || c == CODEC_HEVC) && !offered_codecs.contains(&c) {
+            offered_codecs.push(c);
         }
     }
+    let selected_codec = if cfg.encoder == VideoEncoder::Software && offered_codecs.contains(&CODEC_H264) {
+        // Software x264 with sliced-threads=1 has sub-10ms zero-frame-buffer latency and ~7x lower
+        // CPU load than software x265 (especially on ARM64 where distro libx265 is built noasm).
+        Some(CODEC_H264)
+    } else {
+        offered_codecs.first().copied()
+    };
     let [range] = r.expect_scalar::<1>(9).map_err(|_| STATUS_INVALID)?;
     let [chroma] = r.expect_scalar::<1>(10).map_err(|_| STATUS_INVALID)?;
     r.finish().map_err(|_| STATUS_INVALID)?;
