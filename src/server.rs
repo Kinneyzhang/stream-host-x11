@@ -1052,6 +1052,7 @@ async fn handle_streaming(
             }
             KIND_REQUEST_IDR => {
                 if let Some(stream) = active_stream.as_ref() {
+                    eprintln!("[{remote}] REQUEST_IDR wire={}", stream.wire_id);
                     stream.idr_notify.notify_one();
                     let mut body = Vec::with_capacity(16);
                     put_scalar(&mut body, 1, &[1u8]);
@@ -1542,6 +1543,7 @@ fn parse_start_request(
         bitrate_kbps,
         max_shard: MAX_VIDEO_SHARD,
         fec_pct: cfg.fec_pct.min(25),
+        enable_audio: cfg.enable_audio,
         draw_mouse: !ext_cursor_enabled,
     })
 }

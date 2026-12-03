@@ -2,7 +2,10 @@
 //! QUIC protocol (interoperable with StreamClient.app and 0WD0/stream-client-android).
 
 mod audio_pw;
+mod bitrate;
+mod capture;
 mod creds;
+mod encoder;
 mod server;
 mod video_vaapi;
 mod x11_backend;
