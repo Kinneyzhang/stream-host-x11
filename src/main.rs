@@ -7,14 +7,23 @@ mod server;
 mod video_vaapi;
 mod x11_backend;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use creds::{CredentialStore, format_uuid};
 use server::HostConfig;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use video_vaapi::VideoEncoder;
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum EncoderArg {
+    Auto,
+    Vaapi,
+    Nvenc,
+    Software,
+}
 
 #[derive(Parser)]
-#[command(name = "stream-host-x11", version, about = "X11 + VA-API QUIC host for 0WD0/stream-* v1")]
+#[command(name = "stream-host-x11", version, about = "X11 QUIC remote desktop host for 0WD0/stream-* v1 (VA-API / NVENC / x264-x265)")]
 struct Cli {
     /// Directory storing host identity, TLS cert/key, invitations, and enrolled clients.
     #[arg(long, global = true, default_value = "~/.local/state/stream-host")]
@@ -47,6 +56,10 @@ enum Commands {
         /// Disable PipeWire audio capture and microphone uplink.
         #[arg(long, default_value_t = false)]
         no_audio: bool,
+
+        /// Video encoder backend (auto probes VA-API -> NVENC -> software x264/x265).
+        #[arg(long, value_enum, default_value_t = EncoderArg::Auto)]
+        encoder: EncoderArg,
 
         /// Do not auto-switch XRandR display resolution to match client stream requests.
         #[arg(long, default_value_t = false)]
@@ -135,8 +148,15 @@ async fn main() {
             name,
             fec,
             no_audio,
+            encoder,
             no_mode_switch,
         } => {
+            let resolved_encoder = match encoder {
+                EncoderArg::Auto => VideoEncoder::auto_detect(),
+                EncoderArg::Vaapi => VideoEncoder::Vaapi,
+                EncoderArg::Nvenc => VideoEncoder::Nvenc,
+                EncoderArg::Software => VideoEncoder::Software,
+            };
             let cfg = HostConfig {
                 bind,
                 display_env: display,
@@ -144,6 +164,7 @@ async fn main() {
                 fec_pct: fec.min(25),
                 enable_audio: !no_audio,
                 auto_mode: !no_mode_switch,
+                encoder: resolved_encoder,
             };
             if let Err(e) = server::run_server(store, cfg).await {
                 eprintln!("server error: {e}");

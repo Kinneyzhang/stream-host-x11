@@ -9,7 +9,7 @@ use crate::audio_pw::{run_audio_sender, run_mic_receiver};
 use crate::creds::{
     CREDENTIAL_SCHEME_P256, CredentialStore, SEND_INPUT, format_uuid, sha256, verify_p256_low_s,
 };
-use crate::video_vaapi::{VideoStreamSpec, run_video_sender};
+use crate::video_vaapi::{VideoEncoder, VideoStreamSpec, run_video_sender};
 use crate::x11_backend::{
     X11CursorTracker, X11Display, X11InputInjector, query_displays, set_output_mode,
 };
@@ -95,6 +95,7 @@ pub struct HostConfig {
     pub fec_pct: u8,
     pub enable_audio: bool,
     pub auto_mode: bool,
+    pub encoder: VideoEncoder,
 }
 
 pub async fn run_server(store: CredentialStore, cfg: HostConfig) -> Result<(), String> {
@@ -134,9 +135,10 @@ pub async fn run_server(store: CredentialStore, cfg: HostConfig) -> Result<(), S
 
     let pin_hex = hex_lower(&store.host_pin());
     eprintln!(
-        "stream-host-x11 listening on udp://{} (display={}, host_id={}, pin={}, fec={}%, audio={})",
+        "stream-host-x11 listening on udp://{} (display={}, encoder={}, host_id={}, pin={}, fec={}%, audio={})",
         local_addr,
         cfg.display_env,
+        cfg.encoder.name(),
         format_uuid(&store.host_id()),
         &pin_hex[..16],
         cfg.fec_pct,
@@ -855,7 +857,7 @@ async fn handle_streaming(
                                 stream.spec.height,
                                 stream.spec.fps,
                                 stream.spec.bitrate_kbps,
-                                if stream.spec.codec == CODEC_HEVC { "hevc_vaapi" } else { "h264_vaapi" },
+                                stream.spec.encoder.label(stream.spec.codec),
                                 stream.spec.display.width,
                                 stream.spec.display.height,
                                 ext_cursor_enabled
@@ -1524,6 +1526,7 @@ fn parse_start_request(
     Ok(VideoStreamSpec {
         display_env: cfg.display_env.clone(),
         display,
+        encoder: cfg.encoder,
         wire_id: 0,
         codec,
         width,

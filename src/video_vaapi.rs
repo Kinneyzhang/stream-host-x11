@@ -1,8 +1,9 @@
-//! Intel VA-API (h264_vaapi / hevc_vaapi) X11 capture & Annex-B access-unit streamer
+//! X11 capture & Annex-B access-unit streamer supporting VA-API, NVENC, and CPU x264/x265
 //! using stream-wire VideoPacketizer + Cauchy RS-FEC over QUIC datagrams.
 
 use crate::x11_backend::X11Display;
 use quinn::Connection;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,10 +13,90 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::Notify;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoEncoder {
+    Vaapi,
+    Nvenc,
+    Software,
+}
+
+impl VideoEncoder {
+    pub fn label(self, codec: u16) -> &'static str {
+        let hevc = codec == 2;
+        match self {
+            Self::Vaapi => if hevc { "hevc_vaapi" } else { "h264_vaapi" },
+            Self::Nvenc => if hevc { "hevc_nvenc" } else { "h264_nvenc" },
+            Self::Software => if hevc { "libx265" } else { "libx264" },
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Vaapi => "vaapi",
+            Self::Nvenc => "nvenc",
+            Self::Software => "software",
+        }
+    }
+
+    pub fn auto_detect() -> Self {
+        if Path::new("/dev/dri/renderD128").exists()
+            && probe_ffmpeg(&[
+                "-vaapi_device",
+                "/dev/dri/renderD128",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=64x64:d=0.1",
+                "-vf",
+                "format=nv12,hwupload",
+                "-c:v",
+                "h264_vaapi",
+                "-frames:v",
+                "1",
+                "-f",
+                "null",
+                "-",
+            ])
+        {
+            return Self::Vaapi;
+        }
+        if Path::new("/dev/nvidia0").exists()
+            && probe_ffmpeg(&[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=64x64:d=0.1",
+                "-c:v",
+                "h264_nvenc",
+                "-frames:v",
+                "1",
+                "-f",
+                "null",
+                "-",
+            ])
+        {
+            return Self::Nvenc;
+        }
+        Self::Software
+    }
+}
+
+fn probe_ffmpeg(args: &[&str]) -> bool {
+    std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error"])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 #[derive(Clone, Debug)]
 pub struct VideoStreamSpec {
     pub display_env: String,
     pub display: X11Display,
+    pub encoder: VideoEncoder,
     pub wire_id: u32,
     pub codec: u16, // 1 = H.264, 2 = HEVC
     pub width: u16,
@@ -141,85 +222,196 @@ pub async fn run_video_sender(
 
 fn spawn_ffmpeg(spec: &VideoStreamSpec) -> std::io::Result<tokio::process::Child> {
     let is_hevc = spec.codec == 2;
-    let encoder = if is_hevc { "hevc_vaapi" } else { "h264_vaapi" };
     let out_fmt = if is_hevc { "hevc" } else { "h264" };
     let video_size = format!("{}x{}", spec.display.width, spec.display.height);
     let input_spec = format!("{}.0+{},{}", spec.display_env, spec.display.origin_x, spec.display.origin_y);
     let is_native = u32::from(spec.width) == spec.display.width
         && u32::from(spec.height) == spec.display.height;
-    let vf = if is_native {
-        "scale=out_color_matrix=bt709,format=nv12,hwupload".to_owned()
-    } else {
-        format!(
-            "format=nv12,hwupload,scale_vaapi=w={}:h={}:mode=hq:out_color_matrix=bt709",
-            spec.width, spec.height
-        )
-    };
-    let quality = if spec.bitrate_kbps <= 2500 {
-        "22"
-    } else if spec.bitrate_kbps <= 6000 {
-        "20"
-    } else {
-        "18"
-    };
+    let fps_str = spec.fps.to_string();
     let bitrate = format!("{}k", spec.bitrate_kbps);
-    let bufsize = format!("{}k", spec.bitrate_kbps.max(1000));
-    let gop = (spec.fps * 20).clamp(300, 1200).to_string();
+    let buf_kbps = spec.bitrate_kbps.max(1000);
+    let bufsize = format!("{buf_kbps}k");
+    let gop_num = (spec.fps * 20).clamp(300, 1200);
+    let gop = gop_num.to_string();
 
     let mut cmd = Command::new("ffmpeg");
     cmd.env("DISPLAY", &spec.display_env)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-vaapi_device",
-            "/dev/dri/renderD128",
-            "-f",
-            "x11grab",
-            "-draw_mouse",
-            if spec.draw_mouse { "1" } else { "0" },
-            "-framerate",
-            &spec.fps.to_string(),
-            "-video_size",
-            &video_size,
-            "-i",
-            &input_spec,
-            "-vf",
-            &vf,
-            "-c:v",
-            encoder,
-            "-rc_mode",
-            "QVBR",
-            "-global_quality",
-            quality,
-            "-b:v",
-            &bitrate,
-            "-maxrate",
-            &bitrate,
-            "-bufsize",
-            &bufsize,
-            "-bf",
-            "0",
-            "-g",
-            &gop,
-            "-color_range",
-            "tv",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-aud",
-            if is_hevc { "0" } else { "1" },
-            "-f",
-            out_fmt,
-            "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true);
+        .args(["-hide_banner", "-loglevel", "error"]);
+
+    if spec.encoder == VideoEncoder::Vaapi {
+        cmd.args(["-vaapi_device", "/dev/dri/renderD128"]);
+    }
+
+    cmd.args([
+        "-f",
+        "x11grab",
+        "-draw_mouse",
+        if spec.draw_mouse { "1" } else { "0" },
+        "-framerate",
+        &fps_str,
+        "-video_size",
+        &video_size,
+        "-i",
+        &input_spec,
+    ]);
+
+    match spec.encoder {
+        VideoEncoder::Vaapi => {
+            let vf = if is_native {
+                "scale=out_color_matrix=bt709,format=nv12,hwupload".to_owned()
+            } else {
+                format!(
+                    "format=nv12,hwupload,scale_vaapi=w={}:h={}:mode=hq:out_color_matrix=bt709",
+                    spec.width, spec.height
+                )
+            };
+            let quality = if spec.bitrate_kbps <= 2500 {
+                "22"
+            } else if spec.bitrate_kbps <= 6000 {
+                "20"
+            } else {
+                "18"
+            };
+            cmd.args([
+                "-vf",
+                &vf,
+                "-c:v",
+                spec.encoder.label(spec.codec),
+                "-rc_mode",
+                "QVBR",
+                "-global_quality",
+                quality,
+                "-b:v",
+                &bitrate,
+                "-maxrate",
+                &bitrate,
+                "-bufsize",
+                &bufsize,
+                "-bf",
+                "0",
+                "-g",
+                &gop,
+                "-aud",
+                if is_hevc { "0" } else { "1" },
+            ]);
+        }
+        VideoEncoder::Nvenc => {
+            let vf = if is_native {
+                "scale=out_color_matrix=bt709,format=nv12".to_owned()
+            } else {
+                format!(
+                    "scale=w={}:h={}:flags=lanczos:out_color_matrix=bt709,format=nv12",
+                    spec.width, spec.height
+                )
+            };
+            let cq = if spec.bitrate_kbps <= 2500 {
+                "23"
+            } else if spec.bitrate_kbps <= 6000 {
+                "21"
+            } else {
+                "19"
+            };
+            cmd.args([
+                "-vf",
+                &vf,
+                "-c:v",
+                spec.encoder.label(spec.codec),
+                "-preset",
+                "p4",
+                "-tune",
+                "ull",
+                "-rc",
+                "vbr",
+                "-cq",
+                cq,
+                "-b:v",
+                &bitrate,
+                "-maxrate",
+                &bitrate,
+                "-bufsize",
+                &bufsize,
+                "-bf",
+                "0",
+                "-g",
+                &gop,
+                "-aud",
+                if is_hevc { "0" } else { "1" },
+            ]);
+        }
+        VideoEncoder::Software => {
+            let vf = if is_native {
+                "scale=out_color_matrix=bt709,format=yuv420p".to_owned()
+            } else {
+                format!(
+                    "scale=w={}:h={}:flags=lanczos:out_color_matrix=bt709,format=yuv420p",
+                    spec.width, spec.height
+                )
+            };
+            let crf = if spec.bitrate_kbps <= 2500 {
+                "23"
+            } else if spec.bitrate_kbps <= 6000 {
+                "21"
+            } else {
+                "19"
+            };
+            cmd.args(["-vf", &vf, "-c:v", spec.encoder.label(spec.codec)]);
+            if is_hevc {
+                let x265 = format!(
+                    "keyint={gop_num}:min-keyint=30:bframes=0:repeat-headers=1:aud=0:log-level=error:vbv-maxrate={}:vbv-bufsize={buf_kbps}",
+                    spec.bitrate_kbps
+                );
+                cmd.args([
+                    "-preset",
+                    "ultrafast",
+                    "-tune",
+                    "zerolatency",
+                    "-crf",
+                    crf,
+                    "-x265-params",
+                    &x265,
+                ]);
+            } else {
+                cmd.args([
+                    "-preset",
+                    "superfast",
+                    "-tune",
+                    "zerolatency",
+                    "-profile:v",
+                    "high",
+                    "-crf",
+                    crf,
+                    "-maxrate",
+                    &bitrate,
+                    "-bufsize",
+                    &bufsize,
+                    "-bf",
+                    "0",
+                    "-g",
+                    &gop,
+                    "-x264-params",
+                    "aud=1:repeat-headers=1:sliced-threads=0",
+                ]);
+            }
+        }
+    }
+
+    cmd.args([
+        "-color_range",
+        "tv",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-f",
+        out_fmt,
+        "pipe:1",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::inherit())
+    .kill_on_drop(true);
     cmd.spawn()
 }
 
