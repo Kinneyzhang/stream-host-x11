@@ -125,10 +125,11 @@ pub async fn run_video_sender(
         }
     };
 
+    let mut active_spec = spec;
     let mut last_respawn = Instant::now() - Duration::from_secs(10);
 
     while !stop.load(Ordering::Acquire) {
-        let mut child = match spawn_ffmpeg(&spec) {
+        let mut child = match spawn_ffmpeg(&active_spec) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("ffmpeg spawn failed: {e}");
@@ -141,9 +142,10 @@ pub async fn run_video_sender(
             break;
         };
 
-        let mut splitter = AnnexBFrameSplitter::new(spec.codec == 2);
+        let mut splitter = AnnexBFrameSplitter::new(active_spec.codec == 2);
         let mut read_buf = vec![0u8; 64 * 1024];
         let mut should_respawn = false;
+        let mut frames_emitted: u64 = 0;
 
         loop {
             if stop.load(Ordering::Acquire) {
@@ -167,17 +169,23 @@ pub async fn run_video_sender(
                             if let Some(live_dgram) = conn.max_datagram_size() {
                                 let _ = packetizer.update_datagram_limit(live_dgram);
                             }
-                            // Smooth out large IDR / scene-change bursts on bandwidth-limited WAN uplinks
-                            // without ever sleeping longer than a frame budget (which would back up ffmpeg's pipe).
+                            // Smooth out IDR keyframes and large P-frame bursts on WAN uplinks:
+                            // - Keyframes get full pacing at 95% of target bitrate (never tail-dropped
+                            //   by a small broadband router buffer).
+                            // - P-frames cap pacing within 2/3 of a frame interval so ffmpeg stdout
+                            //   never backs up even at 60 fps.
                             let pace_bytes_per_ms =
-                                ((u64::from(spec.bitrate_kbps.max(1500)) * 1100) / 8000).max(200);
-                            let frame_budget_us = (1_000_000u64 / u64::from(spec.fps.max(1))) * 2 / 3;
+                                ((u64::from(active_spec.bitrate_kbps.max(1200)) * 950) / 8000).max(160);
+                            let frame_budget_us = (1_000_000u64 / u64::from(active_spec.fps.max(1))) * 2 / 3;
                             for (au, is_key) in splitter.push(&read_buf[..n]) {
+                                frames_emitted += 1;
                                 match packetizer.packetize(au, is_key) {
                                     Ok(packets) => {
                                         let pkts: Vec<Vec<u8>> = packets.collect();
-                                        let pace = (is_key || pkts.len() > 12) && spec.bitrate_kbps <= 12_000;
-                                        let max_sleep_us = if is_key { 45_000 } else { frame_budget_us };
+                                        let pace = (is_key || pkts.len() > 10) && active_spec.bitrate_kbps <= 12_000;
+                                        let max_sleep_us = if is_key { 600_000 } else { frame_budget_us };
+                                        let batch_limit = if is_key { 2 } else { 3 };
+                                        let per_batch_cap = if is_key { 20_000 } else { 8_000 };
                                         let mut slept_us = 0u64;
                                         let mut batch_bytes = 0u64;
                                         let mut sent_in_batch = 0usize;
@@ -189,9 +197,9 @@ pub async fn run_video_sender(
                                             if pace && slept_us < max_sleep_us {
                                                 batch_bytes += plen;
                                                 sent_in_batch += 1;
-                                                if sent_in_batch >= 3 {
+                                                if sent_in_batch >= batch_limit {
                                                     let raw_us = (batch_bytes * 1000) / pace_bytes_per_ms;
-                                                    let delay_us = raw_us.min(8_000).min(max_sleep_us - slept_us);
+                                                    let delay_us = raw_us.min(per_batch_cap).min(max_sleep_us - slept_us);
                                                     if delay_us >= 500 {
                                                         tokio::time::sleep(Duration::from_micros(delay_us)).await;
                                                         slept_us += delay_us;
@@ -221,6 +229,12 @@ pub async fn run_video_sender(
         let _ = child.wait().await;
         if !should_respawn || stop.load(Ordering::Acquire) {
             break;
+        }
+        // If a hardware encoder exited immediately before emitting any frame (e.g. GPU memory pressure),
+        // fall back cleanly to software encoding instead of spinning.
+        if frames_emitted == 0 && active_spec.encoder == VideoEncoder::Nvenc {
+            eprintln!("NVENC exited before first frame; falling back to software encoder");
+            active_spec.encoder = VideoEncoder::Software;
         }
     }
 }
@@ -312,13 +326,16 @@ fn spawn_ffmpeg(spec: &VideoStreamSpec) -> std::io::Result<tokio::process::Child
                 )
             };
             let cq = if spec.bitrate_kbps <= 2500 {
-                "23"
+                "22"
             } else if spec.bitrate_kbps <= 6000 {
-                "21"
+                "20"
             } else {
-                "19"
+                "18"
             };
+            let nv_buf = format!("{}k", (spec.bitrate_kbps / 2).clamp(600, 10_000));
             cmd.args([
+                "-filter_threads",
+                "4",
                 "-vf",
                 &vf,
                 "-c:v",
@@ -332,11 +349,15 @@ fn spawn_ffmpeg(spec: &VideoStreamSpec) -> std::io::Result<tokio::process::Child
                 "-cq",
                 cq,
                 "-b:v",
-                &bitrate,
+                "0",
                 "-maxrate",
                 &bitrate,
                 "-bufsize",
-                &bufsize,
+                &nv_buf,
+                "-spatial-aq",
+                "1",
+                "-zerolatency",
+                "1",
                 "-bf",
                 "0",
                 "-g",
@@ -355,16 +376,22 @@ fn spawn_ffmpeg(spec: &VideoStreamSpec) -> std::io::Result<tokio::process::Child
                 )
             };
             let crf = if spec.bitrate_kbps <= 2500 {
-                "23"
+                "20"
             } else if spec.bitrate_kbps <= 6000 {
-                "21"
-            } else {
                 "19"
+            } else {
+                "18"
             };
+            let sw_buf_kbps = if spec.bitrate_kbps <= 4000 {
+                (spec.bitrate_kbps / 3).clamp(450, 900)
+            } else {
+                (spec.bitrate_kbps / 2).clamp(1500, 8000)
+            };
+            let sw_buf = format!("{sw_buf_kbps}k");
             cmd.args(["-filter_threads", "4", "-vf", &vf, "-c:v", spec.encoder.label(spec.codec)]);
             if is_hevc {
                 let x265 = format!(
-                    "keyint={gop_num}:min-keyint=30:bframes=0:frame-threads=1:rc-lookahead=0:pools=6:repeat-headers=1:aud=0:log-level=error:vbv-maxrate={}:vbv-bufsize={buf_kbps}",
+                    "keyint={gop_num}:min-keyint=30:bframes=0:frame-threads=1:rc-lookahead=0:pools=6:repeat-headers=1:aud=0:log-level=error:vbv-maxrate={}:vbv-bufsize={sw_buf_kbps}",
                     spec.bitrate_kbps
                 );
                 cmd.args([
@@ -380,7 +407,7 @@ fn spawn_ffmpeg(spec: &VideoStreamSpec) -> std::io::Result<tokio::process::Child
             } else {
                 cmd.args([
                     "-preset",
-                    "superfast",
+                    "veryfast",
                     "-tune",
                     "zerolatency",
                     "-profile:v",
@@ -390,13 +417,13 @@ fn spawn_ffmpeg(spec: &VideoStreamSpec) -> std::io::Result<tokio::process::Child
                     "-maxrate",
                     &bitrate,
                     "-bufsize",
-                    &bufsize,
+                    &sw_buf,
                     "-bf",
                     "0",
                     "-g",
                     &gop,
                     "-x264-params",
-                    "aud=1:repeat-headers=1:sliced-threads=1:threads=6:rc-lookahead=0:sync-lookahead=0",
+                    "aud=1:repeat-headers=1:sliced-threads=1:threads=6:rc-lookahead=0:sync-lookahead=0:vbv-init=0.5:aq-mode=2",
                 ]);
             }
         }
