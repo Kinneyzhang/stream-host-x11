@@ -180,7 +180,59 @@ fn run_encode_send_loop(
     let active_backend = encoder.active_backend();
     let mut bitrate_ctl = BitrateController::new(spec.bitrate_kbps);
 
+    // Decouple network datagram pacing onto its own sender thread so encode never stalls on sleep().
+    let (tx_pkts, rx_pkts) = std::sync::mpsc::sync_channel::<(Vec<Vec<u8>>, bool, u32)>(2);
+    let send_conn = conn.clone();
+    let send_stop = stop.clone();
+    let send_wire = spec.wire_id;
     let frame_budget_us = (1_000_000u64 / u64::from(spec.fps.max(1))) * 2 / 3;
+    let sender_thread = std::thread::Builder::new()
+        .name(format!("tx-w{}", spec.wire_id))
+        .spawn(move || {
+            while let Ok((pkts, is_key, cur_kbps)) = rx_pkts.recv() {
+                if send_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                // Only pace keyframes and genuinely large P-frame bursts (>16 datagrams / ~18 KB);
+                // normal 3-12 KB P-frames fit inside router queues with zero sleep latency.
+                let pace = (is_key || pkts.len() > 16) && cur_kbps <= 12_000;
+                let pace_bytes_per_ms =
+                    ((u64::from(cur_kbps.max(400)) * 920) / 8000).max(60);
+                let max_sleep_us = if is_key { 450_000 } else { frame_budget_us };
+                let batch_limit = if is_key { 2 } else { 4 };
+                let per_batch_cap = if is_key { 16_000 } else { 5_000 };
+                let mut slept_us = 0u64;
+                let mut batch_bytes = 0u64;
+                let mut sent_in_batch = 0usize;
+
+                for pkt in pkts {
+                    let plen = pkt.len() as u64;
+                    if let Err(e) = send_conn.send_datagram(pkt.into()) {
+                        eprintln!(
+                            "send_datagram error on wire={send_wire}: {e} (pkt={plen}B max_dgram={:?})",
+                            send_conn.max_datagram_size()
+                        );
+                        break;
+                    }
+                    if pace && slept_us < max_sleep_us {
+                        batch_bytes += plen;
+                        sent_in_batch += 1;
+                        if sent_in_batch >= batch_limit {
+                            let raw_us = (batch_bytes * 1000) / pace_bytes_per_ms;
+                            let delay_us = raw_us.min(per_batch_cap).min(max_sleep_us - slept_us);
+                            if delay_us >= 500 {
+                                std::thread::sleep(Duration::from_micros(delay_us));
+                                slept_us += delay_us;
+                            }
+                            batch_bytes = 0;
+                            sent_in_batch = 0;
+                        }
+                    }
+                }
+            }
+        })
+        .ok();
+
     let mut window_start = Instant::now();
     let mut stat_frames: u64 = 0;
     let mut stat_idrs: u64 = 0;
@@ -239,43 +291,8 @@ fn run_encode_send_loop(
             Ok(packets) => {
                 let pkts: Vec<Vec<u8>> = packets.collect();
                 let cur_kbps = bitrate_ctl.current_kbps();
-                // Pace keyframes smoothly at 92% of active bitrate so small WAN router buffers
-                // never tail-drop IDR shards; cap P-frame pacing within 2/3 of frame interval.
-                let pace = (is_key || pkts.len() > 8) && cur_kbps <= 12_000;
-                let pace_bytes_per_ms =
-                    ((u64::from(cur_kbps.max(400)) * 920) / 8000).max(60);
-                let max_sleep_us = if is_key { 500_000 } else { frame_budget_us };
-                let batch_limit = if is_key { 2 } else { 3 };
-                let per_batch_cap = if is_key { 18_000 } else { 6_000 };
-                let mut slept_us = 0u64;
-                let mut batch_bytes = 0u64;
-                let mut sent_in_batch = 0usize;
-
-                for pkt in pkts {
-                    let plen = pkt.len() as u64;
-                    if let Err(e) = conn.send_datagram(pkt.into()) {
-                        eprintln!(
-                            "send_datagram error on wire={}: {e} (pkt={}B max_dgram={:?})",
-                            spec.wire_id,
-                            plen,
-                            conn.max_datagram_size()
-                        );
-                        break;
-                    }
-                    if pace && slept_us < max_sleep_us {
-                        batch_bytes += plen;
-                        sent_in_batch += 1;
-                        if sent_in_batch >= batch_limit {
-                            let raw_us = (batch_bytes * 1000) / pace_bytes_per_ms;
-                            let delay_us = raw_us.min(per_batch_cap).min(max_sleep_us - slept_us);
-                            if delay_us >= 500 {
-                                std::thread::sleep(Duration::from_micros(delay_us));
-                                slept_us += delay_us;
-                            }
-                            batch_bytes = 0;
-                            sent_in_batch = 0;
-                        }
-                    }
+                if tx_pkts.send((pkts, is_key, cur_kbps)).is_err() {
+                    break;
                 }
             }
             Err(e) => {
@@ -301,7 +318,7 @@ fn run_encode_send_loop(
             let st = conn.stats().path;
             let dropped = mailbox.take_dropped_stale();
             eprintln!(
-                "[telemetry] wire={} enc={} fps={:.1} br={}/{}kbps cap={:.1}ms q={:.1}ms enc={:.1}ms send={:.1}ms avg={:.1}KB max={:.1}KB idr={} drop={} rtt={:.1}ms(min={:.1}) lost={}",
+                "[telemetry] wire={} enc={} fps={:.1} br={}/{}kbps cap={:.1}ms q={:.1}ms enc={:.1}ms txq={:.1}ms avg={:.1}KB max={:.1}KB idr={} drop={} rtt={:.1}ms(min={:.1}) lost={}",
                 spec.wire_id,
                 active_backend.label(spec.codec),
                 stat_frames as f64 / secs,
@@ -329,5 +346,10 @@ fn run_encode_send_loop(
             stat_bytes = 0;
             stat_max_bytes = 0;
         }
+    }
+
+    drop(tx_pkts);
+    if let Some(t) = sender_thread {
+        let _ = t.join();
     }
 }

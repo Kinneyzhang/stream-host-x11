@@ -69,28 +69,35 @@ impl BitrateController {
 
         let delta_sent = path.sent_packets.saturating_sub(self.prev_sent);
         let delta_lost = path.lost_packets.saturating_sub(self.prev_lost);
-        let delta_cong = path.congestion_events.saturating_sub(self.prev_cong);
+        let _delta_cong = path.congestion_events.saturating_sub(self.prev_cong);
         self.prev_sent = path.sent_packets;
         self.prev_lost = path.lost_packets;
         self.prev_cong = path.congestion_events;
 
-        if delta_sent < 12 {
+        if delta_sent < 30 {
             // Static / app-limited desktop: do not ratchet bitrate down or up on idle silence.
             return None;
         }
 
         let rtt_s = path.rtt.as_secs_f64().max(0.001);
         let queue_delay = path.rtt.saturating_sub(path.min_rtt);
-        let loss_congested = delta_lost.saturating_mul(100) >= delta_sent.saturating_mul(2);
+        // Public broadband/Wi-Fi paths routinely exhibit 20-45 ms RTT jitter with zero loss.
+        // Only treat path as congested on real packet loss >= 3% or sustained bufferbloat > 80 ms.
+        let loss_congested = delta_lost.saturating_mul(100) >= delta_sent.saturating_mul(3);
         let delay_congested =
-            queue_delay > Duration::from_millis(25) && queue_delay.as_secs_f64() > rtt_s / 3.0;
-        let congested = delta_cong > 0 || loss_congested || delay_congested;
+            queue_delay > Duration::from_millis(80) && queue_delay.as_secs_f64() > rtt_s * 0.55;
+        let congested = loss_congested || delay_congested;
 
-        // Estimate usable wire budget from cwnd / RTT, reserving audio + RS-FEC overhead.
-        let cwnd_kbps = (path.cwnd as f64 * 8.0) / (rtt_s * 1000.0);
-        let audio_reserve = if has_audio { 160.0 } else { 0.0 };
-        let overhead_mul = 1.0 + f64::from(fec_pct) / 100.0;
-        let budget_kbps = ((cwnd_kbps * 0.88 - audio_reserve).max(0.0) / overhead_mul) as u32;
+        // Only trust cwnd bandwidth estimate when actually sending at significant rate (>= 60 pkts/500ms);
+        // otherwise use a simple multiplicative decrease (20%) to avoid app-limited cwnd collapse.
+        let budget_kbps = if delta_sent >= 60 {
+            let cwnd_kbps = (path.cwnd as f64 * 8.0) / (rtt_s * 1000.0);
+            let audio_reserve = if has_audio { 160.0 } else { 0.0 };
+            let overhead_mul = 1.0 + f64::from(fec_pct) / 100.0;
+            ((cwnd_kbps * 0.88 - audio_reserve).max(0.0) / overhead_mul) as u32
+        } else {
+            0
+        };
 
         self.step(congested, budget_kbps)
     }
@@ -107,20 +114,20 @@ impl BitrateController {
             capped.max(self.floor_kbps)
         } else {
             self.healthy_streak = self.healthy_streak.saturating_add(1);
-            if self.healthy_streak < 6 {
+            if self.healthy_streak < 10 {
                 return None;
             }
             self.healthy_streak = 0;
-            let boost = (self.current_kbps / 6).max(180);
+            let boost = (self.current_kbps / 4).max(250);
             (self.current_kbps + boost).min(self.ceiling_kbps)
         };
 
         if next == self.current_kbps {
             return None;
         }
-        // Avoid noisy reconfigurations (<15%, which trigger NVENC reconfig IDR) unless hitting bounds.
+        // Avoid noisy reconfigurations (<20%, which trigger NVENC reconfig IDR) unless hitting bounds.
         let diff = next.abs_diff(self.current_kbps);
-        if diff * 100 < self.current_kbps * 15 && next != self.ceiling_kbps && next != self.floor_kbps
+        if diff * 100 < self.current_kbps * 20 && next != self.ceiling_kbps && next != self.floor_kbps
         {
             return None;
         }
@@ -139,11 +146,11 @@ mod tests {
         assert_eq!(bc.current_kbps(), 2200);
         let dropped = bc.step(true, 1500).expect("must reduce on congestion");
         assert_eq!(dropped, 1500);
-        // Needs 6 clean intervals before ramping back up.
-        for _ in 0..5 {
+        // Needs 10 clean intervals before ramping back up.
+        for _ in 0..9 {
             assert_eq!(bc.step(false, 4000), None);
         }
-        let up = bc.step(false, 4000).expect("must recover after 6 healthy intervals");
+        let up = bc.step(false, 4000).expect("must recover after 10 healthy intervals");
         assert!(up > 1500 && up <= 2200);
     }
 

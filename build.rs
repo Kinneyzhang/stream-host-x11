@@ -38,6 +38,7 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=libav_encoder");
+    println!("cargo:rustc-link-lib=pthread");
     for tok in libs {
         if let Some(dir) = tok.strip_prefix("-L") {
             println!("cargo:rustc-link-search=native={dir}");

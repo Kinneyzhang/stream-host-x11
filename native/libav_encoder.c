@@ -17,10 +17,13 @@
 #include <libavutil/opt.h>
 #include <libswscale/swscale.h>
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#define SH_SWS_THREADS 4
 
 static uint64_t monotonic_us(void) {
     struct timespec ts;
@@ -39,6 +42,161 @@ static void set_err(char *buf, size_t len, const char *msg, int av_err) {
     }
 }
 
+typedef struct sh_sws_pool {
+    int count;
+    int y0[SH_SWS_THREADS];
+    int h[SH_SWS_THREADS];
+    struct SwsContext *ctx[SH_SWS_THREADS];
+    pthread_t workers[SH_SWS_THREADS - 1];
+    pthread_mutex_t mu;
+    pthread_cond_t cv_start;
+    pthread_cond_t cv_done;
+    uint64_t generation;
+    int pending;
+    int shutdown;
+    int is_yuv420p;
+    const uint8_t *cur_bgra;
+    int cur_stride;
+    AVFrame *cur_dst;
+} sh_sws_pool;
+
+typedef struct sh_sws_worker_arg {
+    sh_sws_pool *pool;
+    int idx;
+} sh_sws_worker_arg;
+
+static void run_sws_strip(sh_sws_pool *pool, int idx) {
+    int y0 = pool->y0[idx];
+    int h = pool->h[idx];
+    if (h <= 0 || !pool->ctx[idx]) return;
+    const uint8_t *src_slices[1] = { pool->cur_bgra + (size_t)y0 * (size_t)pool->cur_stride };
+    int src_strides[1] = { pool->cur_stride };
+    uint8_t *dst_slices[4] = { NULL, NULL, NULL, NULL };
+    int dst_strides[4] = { 0, 0, 0, 0 };
+    dst_slices[0] = pool->cur_dst->data[0] + (size_t)y0 * (size_t)pool->cur_dst->linesize[0];
+    dst_strides[0] = pool->cur_dst->linesize[0];
+    dst_slices[1] = pool->cur_dst->data[1] + (size_t)(y0 / 2) * (size_t)pool->cur_dst->linesize[1];
+    dst_strides[1] = pool->cur_dst->linesize[1];
+    if (pool->is_yuv420p) {
+        dst_slices[2] = pool->cur_dst->data[2] + (size_t)(y0 / 2) * (size_t)pool->cur_dst->linesize[2];
+        dst_strides[2] = pool->cur_dst->linesize[2];
+    }
+    sws_scale(pool->ctx[idx], src_slices, src_strides, 0, h, dst_slices, dst_strides);
+}
+
+static void *sws_worker_main(void *arg) {
+    sh_sws_worker_arg *wa = (sh_sws_worker_arg *)arg;
+    sh_sws_pool *pool = wa->pool;
+    int idx = wa->idx;
+    free(wa);
+    uint64_t seen = 0;
+    for (;;) {
+        pthread_mutex_lock(&pool->mu);
+        while (!pool->shutdown && pool->generation == seen) {
+            pthread_cond_wait(&pool->cv_start, &pool->mu);
+        }
+        if (pool->shutdown) {
+            pthread_mutex_unlock(&pool->mu);
+            break;
+        }
+        seen = pool->generation;
+        pthread_mutex_unlock(&pool->mu);
+
+        run_sws_strip(pool, idx);
+
+        pthread_mutex_lock(&pool->mu);
+        pool->pending--;
+        if (pool->pending == 0) {
+            pthread_cond_signal(&pool->cv_done);
+        }
+        pthread_mutex_unlock(&pool->mu);
+    }
+    return NULL;
+}
+
+static void sws_pool_destroy(sh_sws_pool *pool) {
+    if (!pool) return;
+    if (pool->count > 1) {
+        pthread_mutex_lock(&pool->mu);
+        pool->shutdown = 1;
+        pthread_cond_broadcast(&pool->cv_start);
+        pthread_mutex_unlock(&pool->mu);
+        for (int i = 0; i < pool->count - 1; i++) {
+            pthread_join(pool->workers[i], NULL);
+        }
+        pthread_mutex_destroy(&pool->mu);
+        pthread_cond_destroy(&pool->cv_start);
+        pthread_cond_destroy(&pool->cv_done);
+    }
+    for (int i = 0; i < SH_SWS_THREADS; i++) {
+        if (pool->ctx[i]) sws_freeContext(pool->ctx[i]);
+    }
+    free(pool);
+}
+
+static sh_sws_pool *sws_pool_create(int width, int height, enum AVPixelFormat dst_fmt) {
+    sh_sws_pool *pool = (sh_sws_pool *)calloc(1, sizeof(sh_sws_pool));
+    if (!pool) return NULL;
+    pool->count = SH_SWS_THREADS;
+    pool->is_yuv420p = (dst_fmt == AV_PIX_FMT_YUV420P) ? 1 : 0;
+
+    int strip_h = (height / SH_SWS_THREADS) & ~1;
+    if (strip_h < 16) {
+        free(pool);
+        return NULL;
+    }
+    const int *tbl = sws_getCoefficients(SWS_CS_ITU709);
+    int cur_y = 0;
+    for (int i = 0; i < SH_SWS_THREADS; i++) {
+        int h = (i == SH_SWS_THREADS - 1) ? (height - cur_y) : strip_h;
+        pool->y0[i] = cur_y;
+        pool->h[i] = h;
+        pool->ctx[i] = sws_getContext(
+            width, h, AV_PIX_FMT_BGR0,
+            width, h, dst_fmt,
+            SWS_FAST_BILINEAR, NULL, NULL, NULL
+        );
+        if (!pool->ctx[i]) {
+            pool->count = 0;
+            sws_pool_destroy(pool);
+            return NULL;
+        }
+        sws_setColorspaceDetails(pool->ctx[i], tbl, 1, tbl, 0, 0, 1 << 16, 1 << 16);
+        cur_y += h;
+    }
+
+    pthread_mutex_init(&pool->mu, NULL);
+    pthread_cond_init(&pool->cv_start, NULL);
+    pthread_cond_init(&pool->cv_done, NULL);
+    for (int i = 1; i < SH_SWS_THREADS; i++) {
+        sh_sws_worker_arg *wa = (sh_sws_worker_arg *)malloc(sizeof(sh_sws_worker_arg));
+        wa->pool = pool;
+        wa->idx = i;
+        pthread_create(&pool->workers[i - 1], NULL, sws_worker_main, wa);
+    }
+    return pool;
+}
+
+static void sws_pool_convert(sh_sws_pool *pool, const uint8_t *bgra, int stride, AVFrame *dst) {
+    pthread_mutex_lock(&pool->mu);
+    pool->cur_bgra = bgra;
+    pool->cur_stride = stride;
+    pool->cur_dst = dst;
+    pool->pending = pool->count - 1;
+    pool->generation++;
+    pthread_cond_broadcast(&pool->cv_start);
+    pthread_mutex_unlock(&pool->mu);
+
+    // Main thread processes strip 0 in parallel with workers 1..3.
+    run_sws_strip(pool, 0);
+
+    pthread_mutex_lock(&pool->mu);
+    while (pool->pending > 0) {
+        pthread_cond_wait(&pool->cv_done, &pool->mu);
+    }
+    pthread_mutex_unlock(&pool->mu);
+}
+
 struct sh_encoder {
     sh_encoder_config cfg;
     int active_backend;
@@ -51,6 +209,7 @@ struct sh_encoder {
     AVFrame *hw_frame;
     AVPacket *pkt;
     struct SwsContext *sws;
+    sh_sws_pool *sws_pool;
 
     // Output buffer ensuring every IDR frame begins with cached parameter sets (VPS/SPS/PPS)
     // and stripping nothing from the codec's native Annex-B framing.
@@ -361,22 +520,29 @@ static int setup_sw_pipeline(sh_encoder *enc, char *err_buf, size_t err_len) {
         sws_freeContext(enc->sws);
         enc->sws = NULL;
     }
-    int sws_flags = (enc->cfg.src_width == enc->cfg.out_width && enc->cfg.src_height == enc->cfg.out_height)
-                        ? SWS_FAST_BILINEAR
-                        : SWS_BILINEAR;
-    enc->sws = sws_getContext(
-        enc->cfg.src_width, enc->cfg.src_height, AV_PIX_FMT_BGR0,
-        enc->cfg.out_width, enc->cfg.out_height, sw_fmt,
-        sws_flags, NULL, NULL, NULL
-    );
-    if (!enc->sws) {
-        set_err(err_buf, err_len, "sws_getContext failed", 0);
-        return AVERROR(EINVAL);
+    if (enc->sws_pool) {
+        sws_pool_destroy(enc->sws_pool);
+        enc->sws_pool = NULL;
     }
-    // Configure BT.709 RGB -> limited-range YUV conversion matrix.
-    const int *inv_table = sws_getCoefficients(SWS_CS_ITU709);
-    const int *table = sws_getCoefficients(SWS_CS_ITU709);
-    sws_setColorspaceDetails(enc->sws, inv_table, 1 /* src full RGB */, table, 0 /* dst TV YUV */, 0, 1 << 16, 1 << 16);
+    int is_native = (enc->cfg.src_width == enc->cfg.out_width && enc->cfg.src_height == enc->cfg.out_height);
+    if (is_native) {
+        enc->sws_pool = sws_pool_create(enc->cfg.out_width, enc->cfg.out_height, sw_fmt);
+    }
+    if (!enc->sws_pool) {
+        int sws_flags = is_native ? SWS_FAST_BILINEAR : SWS_BILINEAR;
+        enc->sws = sws_getContext(
+            enc->cfg.src_width, enc->cfg.src_height, AV_PIX_FMT_BGR0,
+            enc->cfg.out_width, enc->cfg.out_height, sw_fmt,
+            sws_flags, NULL, NULL, NULL
+        );
+        if (!enc->sws) {
+            set_err(err_buf, err_len, "sws_getContext failed", 0);
+            return AVERROR(EINVAL);
+        }
+        const int *inv_table = sws_getCoefficients(SWS_CS_ITU709);
+        const int *table = sws_getCoefficients(SWS_CS_ITU709);
+        sws_setColorspaceDetails(enc->sws, inv_table, 1 /* src full RGB */, table, 0 /* dst TV YUV */, 0, 1 << 16, 1 << 16);
+    }
     return 0;
 }
 
@@ -492,13 +658,17 @@ int sh_encoder_encode_bgra(
         return r;
     }
 
-    const uint8_t *src_slices[1] = { bgra };
-    int src_strides[1] = { stride };
-    sws_scale(
-        enc->sws,
-        src_slices, src_strides, 0, enc->cfg.src_height,
-        enc->sw_frame->data, enc->sw_frame->linesize
-    );
+    if (enc->sws_pool) {
+        sws_pool_convert(enc->sws_pool, bgra, stride, enc->sw_frame);
+    } else {
+        const uint8_t *src_slices[1] = { bgra };
+        int src_strides[1] = { stride };
+        sws_scale(
+            enc->sws,
+            src_slices, src_strides, 0, enc->cfg.src_height,
+            enc->sw_frame->data, enc->sw_frame->linesize
+        );
+    }
 
     AVFrame *submit = enc->sw_frame;
     if (enc->active_backend == SH_BACKEND_VAAPI) {
@@ -584,6 +754,7 @@ void sh_encoder_close(sh_encoder *enc) {
     if (enc->sw_frame) av_frame_free(&enc->sw_frame);
     if (enc->pkt) av_packet_free(&enc->pkt);
     if (enc->sws) sws_freeContext(enc->sws);
+    if (enc->sws_pool) sws_pool_destroy(enc->sws_pool);
     free(enc->out_buf);
     free(enc->vps);
     free(enc->sps);
