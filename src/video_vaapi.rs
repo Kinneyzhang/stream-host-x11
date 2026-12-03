@@ -181,7 +181,7 @@ fn run_encode_send_loop(
     let mut bitrate_ctl = BitrateController::new(spec.bitrate_kbps);
 
     // Decouple network datagram pacing onto its own sender thread so encode never stalls on sleep().
-    let (tx_pkts, rx_pkts) = std::sync::mpsc::sync_channel::<(Vec<Vec<u8>>, bool, u32)>(2);
+    let (tx_pkts, rx_pkts) = std::sync::mpsc::sync_channel::<(Vec<Vec<u8>>, bool, u32)>(4);
     let send_conn = conn.clone();
     let send_stop = stop.clone();
     let send_wire = spec.wire_id;
@@ -193,14 +193,14 @@ fn run_encode_send_loop(
                 if send_stop.load(Ordering::Acquire) {
                     break;
                 }
-                // Only pace keyframes and genuinely large P-frame bursts (>16 datagrams / ~18 KB);
+                // Only pace keyframes and genuinely large P-frame bursts (>14 datagrams / ~16 KB);
                 // normal 3-12 KB P-frames fit inside router queues with zero sleep latency.
-                let pace = (is_key || pkts.len() > 16) && cur_kbps <= 12_000;
+                let pace = (is_key || pkts.len() > 14) && cur_kbps <= 12_000;
                 let pace_bytes_per_ms =
-                    ((u64::from(cur_kbps.max(400)) * 920) / 8000).max(60);
-                let max_sleep_us = if is_key { 450_000 } else { frame_budget_us };
-                let batch_limit = if is_key { 2 } else { 4 };
-                let per_batch_cap = if is_key { 16_000 } else { 5_000 };
+                    ((u64::from(cur_kbps.max(400)) * 950) / 8000).max(60);
+                let max_sleep_us = if is_key { 360_000 } else { frame_budget_us * 3 };
+                let batch_limit = if is_key { 2 } else { 3 };
+                let per_batch_cap = if is_key { 16_000 } else { 6_000 };
                 let mut slept_us = 0u64;
                 let mut batch_bytes = 0u64;
                 let mut sent_in_batch = 0usize;
@@ -270,7 +270,9 @@ fn run_encode_send_loop(
             }
         }
 
-        let au = match encoder.encode_bgra(&frame.bgra, frame.stride, force_idr) {
+        let enc_res = encoder.encode_bgra(&frame.bgra, frame.stride, force_idr);
+        mailbox.return_buf(frame.bgra);
+        let au = match enc_res {
             Ok(Some(au)) => au,
             Ok(None) => continue,
             Err(e) => {

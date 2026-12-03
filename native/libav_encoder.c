@@ -352,6 +352,22 @@ static int init_vaapi_frames(sh_encoder *enc, AVCodecContext *ctx, char *err_buf
     return 0;
 }
 
+static int64_t nvenc_vbv_buffer_bits(int bitrate_kbps, int fps) {
+    int64_t bps = (int64_t)(bitrate_kbps > 250 ? bitrate_kbps : 250) * 1000LL;
+    int eff_fps = fps > 0 ? fps : 30;
+    if (bitrate_kbps <= 4000) {
+        // Strict ~2-frame VBV for low-bitrate WAN prevents 60-75 KB scene-change spikes
+        // from overflowing a 2-3 Mbps uplink queue and triggering packet loss + IDR stalls.
+        int64_t buf = (bps / eff_fps) * 2;
+        if (buf < 140000) buf = 140000;
+        if (buf > 320000) buf = 320000;
+        return buf;
+    }
+    int64_t buf = bps / 2;
+    if (buf < 350000) buf = 350000;
+    return buf;
+}
+
 static int open_codec_context(sh_encoder *enc, int backend, int bitrate_kbps, char *err_buf, size_t err_len) {
     free_codec_only(enc);
 
@@ -404,27 +420,26 @@ static int open_codec_context(sh_encoder *enc, int backend, int bitrate_kbps, ch
         av_dict_set(&opts, "aud", is_hevc ? "0" : "1", 0);
     } else if (backend == SH_BACKEND_NVENC) {
         ctx->pix_fmt = AV_PIX_FMT_NV12;
-        // Strict low-latency VBV prevents 30 KB drag spikes from overflowing a 2.6 Mbps WAN uplink,
-        // while `vbr` + `spatial-aq=1` + `cq` snaps static desktop text to crisp QP immediately.
-        int64_t buf = (bitrate_kbps <= 4000) ? (bps / 3) : (bps / 2);
-        if (buf < 350000) buf = 350000;
+        int64_t buf = nvenc_vbv_buffer_bits(bitrate_kbps, fps);
         ctx->rc_buffer_size = (int)buf;
-        int cq = (bitrate_kbps <= 2500) ? 22 : (bitrate_kbps <= 6000 ? 20 : 18);
-        char cq_str[16];
-        snprintf(cq_str, sizeof(cq_str), "%d", cq);
+        ctx->rc_initial_buffer_occupancy = (int)((buf * 3) / 4);
 
         av_dict_set(&opts, "preset", "p4", 0);
         av_dict_set(&opts, "tune", "ull", 0);
         av_dict_set(&opts, "rc", "cbr", 0);
+        av_dict_set(&opts, "cbr", "1", 0);
+        av_dict_set(&opts, "multipass", "qres", 0);
+        av_dict_set(&opts, "ldkfs", "2", 0);
+        av_dict_set(&opts, "rc-lookahead", "0", 0);
         av_dict_set(&opts, "zerolatency", "1", 0);
         av_dict_set(&opts, "delay", "0", 0);
         av_dict_set(&opts, "spatial-aq", "1", 0);
         av_dict_set(&opts, "forced-idr", "1", 0);
         av_dict_set(&opts, "aud", is_hevc ? "0" : "1", 0);
-        // Set max_qp / init_qp softly via qmin/qmax so static text refines crisply without overshoot.
+        // Allow momentary high QP on huge WAN scene changes so VBV never bursts to 70 KB,
+        // while static desktop text immediately settles to crisp qmin on the next 3 frames.
         ctx->qmin = is_hevc ? 16 : 18;
-        ctx->qmax = 42;
-        (void)cq_str;
+        ctx->qmax = (bitrate_kbps <= 4000) ? 48 : 42;
     } else {
         // Software fallback: zero-frame-buffer sliced-threads x264 / single-frame-thread x265.
         ctx->pix_fmt = AV_PIX_FMT_YUV420P;
@@ -622,11 +637,11 @@ int sh_encoder_set_bitrate(sh_encoder *enc, int bitrate_kbps, char *err_buf, siz
     if (enc->active_backend == SH_BACKEND_NVENC) {
         // FFmpeg's nvenc.c detects ctx->bit_rate changes on the very next avcodec_send_frame()
         // and invokes nvEncReconfigureEncoder() in-place with zero process restart or frame drop!
-        int64_t buf = (bitrate_kbps <= 4000) ? (bps / 3) : (bps / 2);
-        if (buf < 350000) buf = 350000;
+        int64_t buf = nvenc_vbv_buffer_bits(bitrate_kbps, enc->cfg.fps);
         enc->ctx->bit_rate = bps;
         enc->ctx->rc_max_rate = bps;
         enc->ctx->rc_buffer_size = (int)buf;
+        enc->ctx->rc_initial_buffer_occupancy = (int)((buf * 3) / 4);
         enc->current_bitrate_kbps = bitrate_kbps;
         return 0;
     }

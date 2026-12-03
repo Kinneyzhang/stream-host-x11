@@ -35,6 +35,7 @@ pub struct FrameMailbox {
 
 struct MailboxState {
     latest: Option<CapturedFrame>,
+    free_buf: Option<Vec<u8>>,
     pending_idr: bool,
     closed: bool,
     dropped_stale: u64,
@@ -45,6 +46,7 @@ impl FrameMailbox {
         Arc::new(Self {
             state: Mutex::new(MailboxState {
                 latest: None,
+                free_buf: None,
                 pending_idr: true, // First emitted frame is always an IDR.
                 closed: false,
                 dropped_stale: 0,
@@ -53,10 +55,27 @@ impl FrameMailbox {
         })
     }
 
+    pub fn take_recycle_buf(&self, len: usize) -> Vec<u8> {
+        let mut g = self.state.lock().unwrap();
+        if let Some(buf) = g.free_buf.take() {
+            if buf.len() == len {
+                return buf;
+            }
+        }
+        drop(g);
+        vec![0u8; len]
+    }
+
+    pub fn return_buf(&self, buf: Vec<u8>) {
+        let mut g = self.state.lock().unwrap();
+        g.free_buf = Some(buf);
+    }
+
     pub fn publish(&self, mut frame: CapturedFrame) {
         let mut g = self.state.lock().unwrap();
         if let Some(old) = g.latest.take() {
             frame.force_idr |= old.force_idr;
+            g.free_buf = Some(old.bgra);
             g.dropped_stale += 1;
         }
         if g.pending_idr {
@@ -247,11 +266,13 @@ pub fn run_x11_capture_loop(
 
         // Direct MIT-SHM read takes ~1.1 ms on 1920x1200 and works identically across
         // composited GNOME/KDE and dummy Xorg without XDamage compositor quirks.
+        // Hash the SHM buffer in-place before copying so static ticks allocate 0 bytes and
+        // active ticks copy into a pre-faulted recycled buffer (zero mmap/munmap TLB shootdowns).
         let t0 = Instant::now();
         let captured: Option<Vec<u8>> = {
             #[cfg(target_os = "linux")]
             if let Some(ref region) = shm {
-                match conn
+                let got = conn
                     .shm_get_image(
                         root,
                         origin_x,
@@ -264,52 +285,76 @@ pub fn run_x11_capture_loop(
                         0,
                     )
                     .ok()
-                    .and_then(|c| c.reply().ok())
-                {
-                    Some(_) => Some(region.as_slice().to_vec()),
-                    None => None,
+                    .and_then(|c| c.reply().ok());
+                if got.is_none() {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
                 }
+                let src = region.as_slice();
+                if src.len() < frame_bytes {
+                    continue;
+                }
+                let h = fast_frame_hash(&src[..frame_bytes]);
+                let changed = h != last_hash;
+                last_hash = h;
+
+                if changed {
+                    settle_frames = 3;
+                } else if settle_frames > 0 {
+                    settle_frames -= 1;
+                } else if !need_idr && !need_keepalive {
+                    continue;
+                }
+
+                let mut buf = mailbox.take_recycle_buf(frame_bytes);
+                buf.copy_from_slice(&src[..frame_bytes]);
+                Some(buf)
             } else {
-                conn.get_image(
-                    ImageFormat::Z_PIXMAP,
-                    root,
-                    origin_x,
-                    origin_y,
-                    width,
-                    height,
-                    !0u32,
-                )
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .map(|r| r.data)
+                let Some(data) = conn
+                    .get_image(
+                        ImageFormat::Z_PIXMAP,
+                        root,
+                        origin_x,
+                        origin_y,
+                        width,
+                        height,
+                        !0u32,
+                    )
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .map(|r| r.data)
+                else {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                };
+                if data.len() < frame_bytes {
+                    continue;
+                }
+                let h = fast_frame_hash(&data[..frame_bytes]);
+                let changed = h != last_hash;
+                last_hash = h;
+                if changed {
+                    settle_frames = 3;
+                } else if settle_frames > 0 {
+                    settle_frames -= 1;
+                } else if !need_idr && !need_keepalive {
+                    continue;
+                }
+                Some(data)
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (frame_bytes, root);
+                let _ = (frame_bytes, root, &mut last_hash, &mut settle_frames, need_keepalive);
+                let _ = fast_frame_hash(&[]);
+                let _ = mailbox.take_recycle_buf(0);
                 None
             }
         };
-
         let Some(bgra) = captured else {
             std::thread::sleep(Duration::from_millis(20));
             continue;
         };
-        if bgra.len() < frame_bytes {
-            continue;
-        }
         let capture_us = t0.elapsed().as_micros() as u64;
-
-        let h = fast_frame_hash(&bgra);
-        let changed = h != last_hash;
-        last_hash = h;
-
-        if changed {
-            settle_frames = 3;
-        } else if settle_frames > 0 {
-            settle_frames -= 1;
-        } else if !need_idr && !need_keepalive {
-            continue;
-        }
 
         last_emit = Instant::now();
         mailbox.publish(CapturedFrame {

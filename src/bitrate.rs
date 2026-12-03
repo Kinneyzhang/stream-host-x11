@@ -119,7 +119,14 @@ impl BitrateController {
             }
             self.healthy_streak = 0;
             let boost = (self.current_kbps / 4).max(250);
-            (self.current_kbps + boost).min(self.ceiling_kbps)
+            let raised = (self.current_kbps + boost).min(self.ceiling_kbps);
+            // Snap cleanly to ceiling when within 15% so NVENC doesn't pay a second reconfig IDR
+            // for a tiny final step (e.g., 2062 -> 2200 kbps).
+            if raised.saturating_mul(100) >= self.ceiling_kbps.saturating_mul(85) {
+                self.ceiling_kbps
+            } else {
+                raised
+            }
         };
 
         if next == self.current_kbps {
@@ -151,7 +158,8 @@ mod tests {
             assert_eq!(bc.step(false, 4000), None);
         }
         let up = bc.step(false, 4000).expect("must recover after 10 healthy intervals");
-        assert!(up > 1500 && up <= 2200);
+        // 1500 -> +375 = 1875 >= 85% of 2200 -> snaps directly to ceiling 2200 in one step.
+        assert_eq!(up, 2200);
     }
 
     #[test]
