@@ -1,9 +1,0 @@
-[package]
-name = "sh-encode"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
-description = "In-process low-latency libavcodec video encoder (NVENC, VA-API, x264/x265) and congestion bitrate controller"
-
-[dependencies]
-sh-types = { path = "../sh-types" }

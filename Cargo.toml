@@ -13,20 +13,23 @@ name = "stream-host-linux"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "General Linux (X11 + Wayland) QUIC v1 remote desktop host for gegenbild/stream-*"
+description = "General-purpose Linux (X11 + Wayland) QUIC v1 remote desktop host for gegenbild/stream-*"
 publish = false
 
 [features]
 default = ["x11", "wayland", "audio"]
-x11 = ["dep:sh-backend-x11"]
-wayland = ["dep:sh-backend-wayland"]
-audio = ["sh-server/audio"]
+x11 = ["dep:stream-host-x11"]
+wayland = ["dep:stream-host-wayland"]
+audio = ["stream-host-server/audio", "dep:stream-host-audio"]
 
 [dependencies]
-sh-types = { path = "crates/sh-types" }
-sh-encode = { path = "crates/sh-encode" }
-sh-server = { path = "crates/sh-server", default-features = false }
-sh-backend-x11 = { path = "crates/sh-backend-x11", optional = true }
-sh-backend-wayland = { path = "crates/sh-backend-wayland", optional = true }
+stream-host-core = { path = "crates/stream-host-core" }
+stream-host-encode = { path = "crates/stream-host-encode" }
+stream-host-server = { path = "crates/stream-host-server", default-features = false }
+stream-host-audio = { path = "crates/stream-host-audio", optional = true }
+stream-host-x11 = { path = "crates/stream-host-x11", optional = true }
+stream-host-wayland = { path = "crates/stream-host-wayland", optional = true }
 tokio = { workspace = true }
 clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

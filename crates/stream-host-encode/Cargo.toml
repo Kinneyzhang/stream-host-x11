@@ -1,0 +1,9 @@
+[package]
+name = "stream-host-encode"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "In-process low-latency libavcodec video encoder (NVENC, VA-API, x264/x265), bitrate controller, and dynamic FEC controller"
+
+[dependencies]
+stream-host-core = { path = "../stream-host-core" }

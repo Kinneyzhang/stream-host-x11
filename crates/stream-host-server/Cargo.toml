@@ -1,0 +1,31 @@
+[package]
+name = "stream-host-server"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Backend-agnostic QUIC v1 + stream-wire streaming server, pairing, live revocation, and video/audio media pipeline"
+
+[features]
+default = ["audio"]
+audio = ["dep:stream-host-audio"]
+
+[dependencies]
+stream-host-core = { path = "../stream-host-core" }
+stream-host-encode = { path = "../stream-host-encode" }
+stream-host-audio = { path = "../stream-host-audio", optional = true }
+stream-wire = { workspace = true }
+quinn = { workspace = true }
+rustls = { workspace = true }
+tokio = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rcgen = "0.13"
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+subtle = "2"
+x509-parser = "0.16"
+zeroize = "1"
+socket2 = "0.6"
+libc = "0.2"

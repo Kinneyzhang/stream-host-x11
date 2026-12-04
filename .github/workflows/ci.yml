@@ -6,12 +6,21 @@ on:
   pull_request:
 
 jobs:
-  build-and-test:
-    runs-on: ubuntu-24.04
+  linux-native:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 24.04 (x86_64)
+            runner: ubuntu-24.04
+          - name: Ubuntu 24.04 (ARM64)
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install native build dependencies
+      - name: Install native build, audio, and Xvfb dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -22,12 +31,60 @@ jobs:
             libswscale-dev \
             libpipewire-0.3-dev \
             libei-dev \
-            libdbus-1-dev
-      - name: Check default workspace (X11 + Wayland + audio)
+            libdbus-1-dev \
+            libopus0 \
+            xvfb \
+            x11-xserver-utils
+      - name: Run full workspace unit + MockBackend E2E tests
         run: cargo test --workspace
-      - name: Check X11-only feature set
-        run: cargo check --no-default-features --features x11,audio
-      - name: Check Wayland-only feature set
-        run: cargo check --no-default-features --features wayland,audio
-      - name: Check minimal headless X11 without audio
-        run: cargo check --no-default-features --features x11
+      - name: Run real X11 backend integration test under Xvfb
+        run: |
+          STREAM_TEST_XVFB=1 xvfb-run -a -s "-screen 0 1280x720x24 +extension RANDR +extension XTEST +extension XFIXES" \
+            cargo test -p stream-host-x11 --test xvfb_integration -- --nocapture
+      - name: Check feature matrix (x11, wayland, minimal)
+        run: |
+          cargo check --no-default-features --features x11,audio
+          cargo check --no-default-features --features wayland,audio
+          cargo check --no-default-features --features x11
+      - name: Verify doctor diagnostics CLI
+        run: cargo run -- doctor --json
+
+  distro-debian12:
+    name: Debian 12 (FFmpeg 5.1)
+    runs-on: ubuntu-24.04
+    container:
+      image: rust:1-bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Debian 12 build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            pkg-config \
+            clang \
+            libavcodec-dev \
+            libavutil-dev \
+            libswscale-dev \
+            libopus0
+      - name: Build and test workspace on FFmpeg 5.1
+        run: cargo test --workspace
+
+  distro-arch:
+    name: Arch Linux (FFmpeg 7 + latest PipeWire/libei)
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust, FFmpeg, PipeWire, libei, and Opus
+        run: |
+          pacman -Syu --noconfirm --needed \
+            rust \
+            pkgconf \
+            ffmpeg \
+            pipewire \
+            libei \
+            dbus \
+            opus
+      - name: Build and test workspace on Arch Linux
+        run: cargo test --workspace

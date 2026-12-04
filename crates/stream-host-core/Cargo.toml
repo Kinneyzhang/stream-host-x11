@@ -1,0 +1,9 @@
+[package]
+name = "stream-host-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Core traits, display descriptors, frame mailbox, HID-to-evdev mapping, and cursor wire encoding for stream-host-linux"
+
+[dependencies]
+sha2 = "0.10"

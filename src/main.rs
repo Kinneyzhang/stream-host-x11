@@ -1,16 +1,20 @@
-//! Thin CLI composing `sh-server` with pluggable Linux display backends (`sh-backend-x11`,
-//! `sh-backend-wayland`), in-process hardware/software encoding (`sh-encode`), and PipeWire audio
-//! (`sh-audio`) for the `gegenbild/stream-*` v1 QUIC remote desktop protocol.
+//! Thin CLI composing `stream-host-server` with pluggable Linux display backends
+//! (`stream-host-x11`, `stream-host-wayland`), hardware/software encoding (`stream-host-encode`),
+//! and PipeWire/PulseAudio audio (`stream-host-audio`) for the `gegenbild/stream-*` v1 QUIC protocol.
 
 use clap::{Parser, Subcommand, ValueEnum};
-use sh_encode::VideoEncoder;
-use sh_server::{CredentialStore, HostConfig, format_uuid, run_server};
-use sh_types::HostBackend;
+use serde::Serialize;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use stream_host_core::HostBackend;
+use stream_host_encode::{EncoderPreference, FecMode, probe_capabilities};
+use stream_host_server::{
+    CredentialStore, HostConfig, ServerAudioConfig, format_uuid, notify_live_revoke,
+    parse_uuid_loose, run_server,
+};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum EncoderArg {
@@ -33,7 +37,7 @@ enum BackendArg {
 #[command(
     name = "stream-host-linux",
     version,
-    about = "General Linux (X11 + Wayland) QUIC v1 remote desktop host for gegenbild/stream-*"
+    about = "General-purpose Linux (X11 + Wayland) QUIC v1 remote desktop host for gegenbild/stream-*"
 )]
 struct Cli {
     /// Directory storing host identity, TLS cert/key, invitations, and enrolled clients.
@@ -48,13 +52,12 @@ struct Cli {
 enum Commands {
     /// Start the QUIC streaming & pairing server.
     Serve {
-        /// UDP address and port to bind.
-        #[arg(long, default_value = "0.0.0.0:47990")]
+        /// UDP address and port to bind (`[::]:47990` enables dual-stack IPv4+IPv6 with auto IPv4 fallback).
+        #[arg(long, default_value = "[::]:47990")]
         bind: SocketAddr,
 
         /// Display & capture backend: auto (Wayland if WAYLAND_DISPLAY is active, else X11),
-        /// x11 (MIT-SHM + XTest), wayland (auto Mutter/Portal), mutter (headless GNOME),
-        /// portal (universal xdg-desktop-portal).
+        /// x11 (MIT-SHM + XTest), wayland (auto Mutter/Portal), mutter (GNOME), portal (universal xdg-desktop-portal).
         #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
         backend: BackendArg,
 
@@ -66,21 +69,41 @@ enum Commands {
         #[arg(long)]
         name: Option<String>,
 
-        /// Initial video RS-FEC parity percentage (0..=25).
-        #[arg(long, default_value_t = 15)]
-        fec: u8,
+        /// Video RS-FEC policy: fixed percentage (0..=25) or adaptive (`auto`, `auto:20`).
+        #[arg(long, default_value = "auto:20")]
+        fec: String,
 
-        /// Disable PipeWire audio capture and microphone uplink.
+        /// Disable desktop audio capture and microphone uplink.
         #[arg(long, default_value_t = false)]
         no_audio: bool,
 
-        /// Video encoder backend (auto probes VA-API -> NVENC -> software x264/x265).
+        /// Disable microphone uplink while keeping desktop audio downlink.
+        #[arg(long, default_value_t = false)]
+        no_microphone: bool,
+
+        /// Keep host local speakers active instead of routing desktop audio to an isolated virtual sink.
+        #[arg(long, default_value_t = false)]
+        local_audio: bool,
+
+        /// Explicit PulseAudio / PipeWire sink or monitor name to capture desktop audio from.
+        #[arg(long)]
+        audio_sink: Option<String>,
+
+        /// Video encoder preference (auto probes VA-API -> NVENC -> software per negotiated codec).
         #[arg(long, value_enum, default_value_t = EncoderArg::Auto)]
         encoder: EncoderArg,
+
+        /// Explicit DRM render device for VA-API (e.g. /dev/dri/renderD129). Defaults to auto-discovery.
+        #[arg(long)]
+        render_device: Option<String>,
 
         /// Do not auto-switch XRandR display resolution to match client stream requests.
         #[arg(long, default_value_t = false)]
         no_mode_switch: bool,
+
+        /// Expose an on-demand virtual display entry (Mutter-Virtual) in Wayland Mutter mode.
+        #[arg(long, default_value_t = false)]
+        virtual_display: bool,
     },
 
     /// Generate a single-use sunshine://pair/v1/... invitation URI.
@@ -109,11 +132,26 @@ enum Commands {
     /// List enrolled client credentials.
     List,
 
-    /// Revoke an enrolled client by principal UUID (with or without dashes).
+    /// Revoke an enrolled client by principal UUID and immediately disconnect active sessions.
     Revoke { principal: String },
 
     /// Show host UUID, SPKI SHA-256 pin, and enrolled client count.
     Info,
+
+    /// Probe GPU encoders, display backends, audio tools, and environment readiness.
+    Doctor {
+        /// Output machine-readable JSON diagnostics.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+
+        /// X11 DISPLAY to probe.
+        #[arg(long, default_value = ":0")]
+        display: String,
+
+        /// Optional explicit DRM render device to probe for VA-API.
+        #[arg(long)]
+        render_device: Option<String>,
+    },
 }
 
 fn expand_state_dir(raw: &str) -> PathBuf {
@@ -123,19 +161,6 @@ fn expand_state_dir(raw: &str) -> PathBuf {
         }
     }
     PathBuf::from(raw)
-}
-
-fn parse_uuid_loose(s: &str) -> Result<[u8; 16], String> {
-    let hex: String = s.chars().filter(|c| *c != '-').collect();
-    if hex.len() != 32 {
-        return Err("principal UUID must contain 32 hex characters".into());
-    }
-    let mut out = [0u8; 16];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
-            .map_err(|_| "invalid hex in principal UUID")?;
-    }
-    Ok(out)
 }
 
 fn default_host_name() -> String {
@@ -152,18 +177,19 @@ fn build_backend(
     arg: BackendArg,
     display_env: String,
     auto_mode: bool,
+    virtual_display: bool,
     state_dir: &Path,
 ) -> Result<Arc<dyn HostBackend>, String> {
     #[cfg(not(feature = "x11"))]
     let _ = (&display_env, auto_mode);
     #[cfg(not(feature = "wayland"))]
-    let _ = state_dir;
+    let _ = (state_dir, virtual_display);
 
     match arg {
         BackendArg::X11 => {
             #[cfg(feature = "x11")]
             {
-                Ok(Arc::new(sh_backend_x11::X11Backend::new(
+                Ok(Arc::new(stream_host_x11::X11Backend::new(
                     display_env,
                     auto_mode,
                 )))
@@ -177,13 +203,14 @@ fn build_backend(
             #[cfg(feature = "wayland")]
             {
                 let mode = match arg {
-                    BackendArg::Mutter => sh_backend_wayland::WaylandMode::Mutter,
-                    BackendArg::Portal => sh_backend_wayland::WaylandMode::Portal,
-                    _ => sh_backend_wayland::WaylandMode::Auto,
+                    BackendArg::Mutter => stream_host_wayland::WaylandMode::Mutter,
+                    BackendArg::Portal => stream_host_wayland::WaylandMode::Portal,
+                    _ => stream_host_wayland::WaylandMode::Auto,
                 };
-                Ok(Arc::new(sh_backend_wayland::WaylandBackend::new(
+                Ok(Arc::new(stream_host_wayland::WaylandBackend::new(
                     mode,
                     state_dir.to_path_buf(),
+                    virtual_display,
                 )))
             }
             #[cfg(not(feature = "wayland"))]
@@ -198,26 +225,28 @@ fn build_backend(
             #[cfg(feature = "wayland")]
             {
                 if std::env::var_os("WAYLAND_DISPLAY").is_some()
-                    && sh_backend_wayland::is_available(sh_backend_wayland::WaylandMode::Auto)
+                    && stream_host_wayland::is_available(stream_host_wayland::WaylandMode::Auto)
                 {
-                    return Ok(Arc::new(sh_backend_wayland::WaylandBackend::new(
-                        sh_backend_wayland::WaylandMode::Auto,
+                    return Ok(Arc::new(stream_host_wayland::WaylandBackend::new(
+                        stream_host_wayland::WaylandMode::Auto,
                         state_dir.to_path_buf(),
+                        virtual_display,
                     )));
                 }
             }
             #[cfg(feature = "x11")]
             {
-                Ok(Arc::new(sh_backend_x11::X11Backend::new(
+                Ok(Arc::new(stream_host_x11::X11Backend::new(
                     display_env,
                     auto_mode,
                 )))
             }
             #[cfg(all(not(feature = "x11"), feature = "wayland"))]
             {
-                Ok(Arc::new(sh_backend_wayland::WaylandBackend::new(
-                    sh_backend_wayland::WaylandMode::Auto,
+                Ok(Arc::new(stream_host_wayland::WaylandBackend::new(
+                    stream_host_wayland::WaylandMode::Auto,
                     state_dir.to_path_buf(),
+                    virtual_display,
                 )))
             }
             #[cfg(all(not(feature = "x11"), not(feature = "wayland")))]
@@ -249,9 +278,221 @@ fn print_terminal_qr(uri: &str) {
     }
 }
 
+fn command_exists(name: &str) -> bool {
+    Command::new("sh")
+        .args(["-c", &format!("command -v {name} >/dev/null 2>&1")])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[derive(Serialize)]
+struct DoctorRenderNode {
+    path: String,
+    vaapi_h264: bool,
+    vaapi_hevc: bool,
+}
+
+#[derive(Serialize)]
+struct DoctorReport {
+    version: &'static str,
+    arch: &'static str,
+    os: &'static str,
+    cpus: usize,
+    features: Vec<&'static str>,
+    render_devices: Vec<DoctorRenderNode>,
+    nvenc_h264: bool,
+    nvenc_hevc: bool,
+    software_h264: bool,
+    software_hevc: bool,
+    x11_connected: bool,
+    x11_displays: usize,
+    wayland_compiled: bool,
+    wayland_display_set: bool,
+    wayland_dbus_ok: bool,
+    wayland_mutter_ready: bool,
+    wayland_portal_ready: bool,
+    audio_libopus: bool,
+    audio_libopus_path: Option<String>,
+    audio_pactl: bool,
+    audio_parec: bool,
+    audio_pw_record: bool,
+    audio_pw_cat: bool,
+    audio_pacat: bool,
+    has_qrencode: bool,
+}
+
+fn run_doctor(json_out: bool, display_env: &str, render_device: Option<&str>) {
+    let mut features = Vec::new();
+    if cfg!(feature = "x11") {
+        features.push("x11");
+    }
+    if cfg!(feature = "wayland") {
+        features.push("wayland");
+    }
+    if cfg!(feature = "audio") {
+        features.push("audio");
+    }
+
+    let enc = probe_capabilities(render_device);
+
+    #[cfg(feature = "x11")]
+    let (x11_connected, x11_displays) = {
+        let x = stream_host_x11::probe_diagnostics(display_env);
+        (x.connected, x.displays)
+    };
+    #[cfg(not(feature = "x11"))]
+    let (x11_connected, x11_displays) = {
+        let _ = display_env;
+        (false, 0)
+    };
+
+    #[cfg(feature = "wayland")]
+    let wl = stream_host_wayland::probe_diagnostics();
+    #[cfg(not(feature = "wayland"))]
+    let wl = (false, std::env::var_os("WAYLAND_DISPLAY").is_some(), false, false, false);
+
+    #[cfg(feature = "wayland")]
+    let (wl_compiled, wl_env, wl_dbus, wl_mutter, wl_portal) = (
+        wl.compiled_in,
+        wl.wayland_display_set,
+        wl.dbus_ok,
+        wl.mutter_ready,
+        wl.portal_ready,
+    );
+    #[cfg(not(feature = "wayland"))]
+    let (wl_compiled, wl_env, wl_dbus, wl_mutter, wl_portal) = wl;
+
+    #[cfg(feature = "audio")]
+    let (a_opus, a_path, a_pactl, a_parec, a_pwrec, a_pwcat, a_pacat) = {
+        let a = stream_host_audio::probe_audio_environment();
+        (
+            a.libopus_loaded,
+            a.libopus_path,
+            a.has_pactl,
+            a.has_parec,
+            a.has_pw_record,
+            a.has_pw_cat,
+            a.has_pacat,
+        )
+    };
+    #[cfg(not(feature = "audio"))]
+    let (a_opus, a_path, a_pactl, a_parec, a_pwrec, a_pwcat, a_pacat) =
+        (false, None, false, false, false, false, false);
+
+    let report = DoctorReport {
+        version: env!("CARGO_PKG_VERSION"),
+        arch: std::env::consts::ARCH,
+        os: std::env::consts::OS,
+        cpus: std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1),
+        features,
+        render_devices: enc
+            .render_devices
+            .into_iter()
+            .map(|d| DoctorRenderNode {
+                path: d.path,
+                vaapi_h264: d.vaapi_h264,
+                vaapi_hevc: d.vaapi_hevc,
+            })
+            .collect(),
+        nvenc_h264: enc.nvenc_h264,
+        nvenc_hevc: enc.nvenc_hevc,
+        software_h264: enc.software_h264,
+        software_hevc: enc.software_hevc,
+        x11_connected,
+        x11_displays,
+        wayland_compiled: wl_compiled,
+        wayland_display_set: wl_env,
+        wayland_dbus_ok: wl_dbus,
+        wayland_mutter_ready: wl_mutter,
+        wayland_portal_ready: wl_portal,
+        audio_libopus: a_opus,
+        audio_libopus_path: a_path,
+        audio_pactl: a_pactl,
+        audio_parec: a_parec,
+        audio_pw_record: a_pwrec,
+        audio_pw_cat: a_pwcat,
+        audio_pacat: a_pacat,
+        has_qrencode: command_exists("qrencode"),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+        );
+        return;
+    }
+
+    println!(
+        "stream-host-linux {} ({}/{}, {} CPUs, features=[{}])",
+        report.version,
+        report.os,
+        report.arch,
+        report.cpus,
+        report.features.join(", ")
+    );
+    println!("Encoders:");
+    if report.render_devices.is_empty() {
+        println!("  VA-API:   none (/dev/dri/renderD* not present)");
+    } else {
+        for d in &report.render_devices {
+            println!(
+                "  VA-API:   {} (h264={}, hevc={})",
+                d.path, d.vaapi_h264, d.vaapi_hevc
+            );
+        }
+    }
+    println!(
+        "  NVENC:    h264={}, hevc={}",
+        report.nvenc_h264, report.nvenc_hevc
+    );
+    println!(
+        "  Software: h264={}, hevc={}",
+        report.software_h264, report.software_hevc
+    );
+    println!("Display backends:");
+    println!(
+        "  X11:      connected={} displays={}",
+        report.x11_connected, report.x11_displays
+    );
+    println!(
+        "  Wayland:  compiled={} env={} dbus={} mutter={} portal={}",
+        report.wayland_compiled,
+        report.wayland_display_set,
+        report.wayland_dbus_ok,
+        report.wayland_mutter_ready,
+        report.wayland_portal_ready
+    );
+    println!("Audio & CLI:");
+    println!(
+        "  libopus={} ({}) pactl={} parec={} pw-record={} pw-cat={} pacat={}",
+        report.audio_libopus,
+        report.audio_libopus_path.as_deref().unwrap_or("none"),
+        report.audio_pactl,
+        report.audio_parec,
+        report.audio_pw_record,
+        report.audio_pw_cat,
+        report.audio_pacat
+    );
+    println!("  qrencode={}", report.has_qrencode);
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+
+    if let Commands::Doctor {
+        json,
+        display,
+        render_device,
+    } = cli.command
+    {
+        run_doctor(json, &display, render_device.as_deref());
+        return;
+    }
+
     let state_dir = expand_state_dir(&cli.state_dir);
     let store = match CredentialStore::open(&state_dir) {
         Ok(s) => s,
@@ -262,6 +503,7 @@ async fn main() {
     };
 
     match cli.command {
+        Commands::Doctor { .. } => unreachable!(),
         Commands::Serve {
             bind,
             backend,
@@ -269,29 +511,52 @@ async fn main() {
             name,
             fec,
             no_audio,
+            no_microphone,
+            local_audio,
+            audio_sink,
             encoder,
+            render_device,
             no_mode_switch,
+            virtual_display,
         } => {
-            let resolved_encoder = match encoder {
-                EncoderArg::Auto => VideoEncoder::auto_detect(),
-                EncoderArg::Vaapi => VideoEncoder::Vaapi,
-                EncoderArg::Nvenc => VideoEncoder::Nvenc,
-                EncoderArg::Software => VideoEncoder::Software,
+            let fec_mode = match FecMode::parse(&fec) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("invalid --fec: {e}");
+                    std::process::exit(2);
+                }
             };
-            let resolved_backend =
-                match build_backend(backend, display, !no_mode_switch, &state_dir) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        eprintln!("backend error: {e}");
-                        std::process::exit(1);
-                    }
-                };
+            let encoder_pref = match encoder {
+                EncoderArg::Auto => EncoderPreference::Auto,
+                EncoderArg::Vaapi => EncoderPreference::Vaapi,
+                EncoderArg::Nvenc => EncoderPreference::Nvenc,
+                EncoderArg::Software => EncoderPreference::Software,
+            };
+            let resolved_backend = match build_backend(
+                backend,
+                display,
+                !no_mode_switch,
+                virtual_display,
+                &state_dir,
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("backend error: {e}");
+                    std::process::exit(1);
+                }
+            };
             let cfg = HostConfig {
                 bind,
                 host_name: name.unwrap_or_else(default_host_name),
-                fec_pct: fec.min(25),
-                enable_audio: !no_audio,
-                encoder: resolved_encoder,
+                fec_mode,
+                audio: ServerAudioConfig {
+                    enabled: !no_audio,
+                    enable_mic: !no_audio && !no_microphone,
+                    local_audio,
+                    audio_sink,
+                },
+                encoder: encoder_pref,
+                render_device,
             };
             if let Err(e) = run_server(store, cfg, resolved_backend).await {
                 eprintln!("server error: {e}");
@@ -336,7 +601,17 @@ async fn main() {
         }
         Commands::Revoke { principal } => match parse_uuid_loose(&principal) {
             Ok(id) => match store.revoke_client(&id) {
-                Ok(true) => println!("Revoked {}", format_uuid(&id)),
+                Ok(true) => {
+                    let live = notify_live_revoke(&state_dir, &id);
+                    if live {
+                        println!(
+                            "Revoked {} (active sessions disconnected)",
+                            format_uuid(&id)
+                        );
+                    } else {
+                        println!("Revoked {}", format_uuid(&id));
+                    }
+                }
                 Ok(false) => {
                     eprintln!(
                         "Principal not found or already revoked: {}",

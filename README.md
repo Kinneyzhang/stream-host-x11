@@ -9,11 +9,11 @@ For native `niri` compositor integration, see [`gegenbild/stream-host-niri`](htt
 
 ## Features
 
-- **X11 and Wayland support**: Captures displays and injects input on Xorg (`XRandR`, `MIT-SHM`, `XTest`, `XFixes`) and Wayland (`PipeWire`, `libei`) via universal `xdg-desktop-portal` or headless GNOME Mutter.
-- **Hardware and software encoding**: Encodes H.264 and HEVC in-process via `libavcodec` (`NVENC`, `VA-API`, `libx264`, `libx265`) with adaptive bitrate control and forward error correction (`RS-FEC`).
+- **X11 and Wayland support**: Captures displays and injects keyboard, pointer, scroll, and multi-touch input across Xorg (`XRandR`, `MIT-SHM`, `XTest`, `XFixes`) and Wayland (`PipeWire`, `libei`, with automatic `xdg-desktop-portal` D-Bus input fallback when `libei` is unavailable, plus GNOME Mutter monitor and on-demand virtual displays).
+- **Multi-GPU hardware and software encoding**: Encodes H.264 and HEVC in-process via `libavcodec` (`VA-API` with automatic `/dev/dri/renderD*` discovery and `QVBR -> VBR -> CBR` fallback for Intel & AMD, `NVENC`, and adaptive-thread `libx264`/`libx265`), selecting hardware encoders per negotiated codec with congestion-aware bitrate control and adaptive `RS-FEC`.
 - **Separate cursor channel**: Streams cursor shape and position over the `EXT_CURSOR` extension on both X11 and Wayland.
-- **Bidirectional audio**: Streams 48 kHz stereo Opus desktop audio with 4+2 RS-FEC and accepts 48 kHz mono Opus microphone uplink via PipeWire or PulseAudio.
-- **QUIC transport and pairing**: Supports P-256 single-use pairing invitations (with optional terminal QR codes), TLS 1.3 0-RTT reconnection, and live resolution/frame-rate switching.
+- **Bidirectional audio**: Streams 48 kHz stereo Opus desktop audio with 4+2 RS-FEC via `parec` or `pw-record` (with optional exclusive virtual sink isolation) and accepts 48 kHz mono Opus microphone uplink via `pw-cat` or `pacat`.
+- **QUIC transport and security**: Dual-stack IPv4/IPv6 UDP binding, P-256 single-use pairing invitations with terminal QR codes, TLS 1.3 0-RTT reconnection, same-client reconnect takeover, advisory `flock` state locking, and immediate live revocation over `revoke.sock`.
 
 ## Requirements
 
@@ -51,7 +51,7 @@ All features are enabled by default. On X11-only hosts without Wayland developme
 | Feature | Default | Description |
 | --- | --- | --- |
 | `x11` | Yes | Pure-Rust X11 backend (`x11rb`) |
-| `wayland` | Yes | Wayland PipeWire + `libei` backend (`xdg-desktop-portal` & Mutter) |
+| `wayland` | Yes | Wayland PipeWire + `libei` / Portal / Mutter backend |
 | `audio` | Yes | PipeWire / PulseAudio Opus audio downlink and microphone uplink |
 
 ```bash
@@ -64,44 +64,51 @@ cargo build --release --no-default-features --features wayland,audio
 
 ## Quick Start
 
-### 1. Start the Server
+### 1. Check Environment Readiness
+
+```bash
+stream-host-linux doctor
+```
+
+### 2. Start the Server
 
 ```bash
 # Auto-detect display backend (Wayland when WAYLAND_DISPLAY is active, else X11 :0)
-# and video encoder (VA-API -> NVENC -> software)
-stream-host-linux serve --bind 0.0.0.0:47990
+# and best hardware/software encoder per negotiated codec
+stream-host-linux serve
 ```
 
 Common options for `serve`:
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--bind <ADDR>` | `0.0.0.0:47990` | UDP listen address |
+| `--bind <ADDR>` | `[::]:47990` | Dual-stack UDP listen address (auto-falls back to `0.0.0.0:47990` if IPv6 is disabled) |
 | `--backend <MODE>` | `auto` | `auto`, `x11`, `wayland`, `mutter`, or `portal` |
 | `--display <DISPLAY>` | `:0` | X11 `DISPLAY` (used by `--backend x11`) |
 | `--encoder <ENC>` | `auto` | `auto`, `vaapi`, `nvenc`, or `software` |
+| `--render-device <PATH>` | auto | Explicit DRM render node for VA-API (e.g. `/dev/dri/renderD129`) |
 | `--name <NAME>` | system hostname | Host display name shown to clients |
-| `--fec <PCT>` | `15` | Initial video RS-FEC parity percentage (`0..=25`) |
+| `--fec <MODE>` | `auto:20` | Fixed `0..=25` or loss-adaptive `auto` / `auto:MAX` video RS-FEC |
+| `--local-audio` | `false` | Keep host speakers active instead of routing audio to an isolated virtual sink |
+| `--audio-sink <NAME>` | default | Explicit PulseAudio / PipeWire sink or monitor source name |
 | `--no-audio` | `false` | Disable desktop audio and microphone uplink |
+| `--no-microphone` | `false` | Disable microphone uplink only |
 | `--no-mode-switch` | `false` | Disable automatic XRandR resolution switching |
-| `--state-dir <DIR>` | `~/.local/state/stream-host` | Directory for host identity, TLS keys, and paired clients |
+| `--virtual-display` | `false` | Expose an on-demand `Mutter-Virtual` monitor in GNOME Mutter mode |
+| `--state-dir <DIR>` | `~/.local/state/stream-host` | Directory for host identity, TLS keys, lockfile, and paired clients |
 
-### 2. Pair a Client
+### 3. Pair and Manage Clients
 
 ```bash
 # Print a single-use sunshine://pair/v1/... URI and terminal QR code
 stream-host-linux invite --host <HOST_IP_OR_DOMAIN> --port 47990 --qr
-```
 
-Scan the QR code or paste the URI into your client. Invitations expire after 300 seconds by default (configurable via `--ttl`, read-only access via `--view-only`).
-
-### 3. Manage Enrolled Clients
-
-```bash
 stream-host-linux info
 stream-host-linux list
 stream-host-linux revoke <PRINCIPAL_UUID>
 ```
+
+`revoke` updates the credential store and signals the running server over `revoke.sock` to disconnect active sessions immediately.
 
 ## Running as a systemd User Service
 
@@ -116,20 +123,29 @@ systemctl --user enable --now stream-host-linux.service
 
 For headless servers running a GPU-accelerated virtual GNOME Wayland desktop, see [`docs/headless-wayland.md`](docs/headless-wayland.md).
 
-## Architecture
+## Architecture & Testing
 
-The project is organized as a Cargo workspace with decoupled crates so display backends, encoding, audio, and protocol layers can be reused independently:
+The workspace is organized into decoupled `stream-host-*` crates:
 
 | Crate | Responsibility |
 | --- | --- |
-| `sh-types` | Core traits (`HostBackend`, `InputSink`), frame mailbox, HID-to-evdev mapping, and cursor wire encoding |
-| `sh-encode` | In-process `libavcodec` encoder (`NVENC`, `VA-API`, software) and congestion-aware bitrate controller |
-| `sh-audio` | PipeWire / PulseAudio 48 kHz Opus audio downlink (4+2 RS-FEC) and microphone uplink |
-| `sh-backend-x11` | Pure-Rust X11 capture, XRandR mode control, XTest input, and XFixes cursor tracking |
-| `sh-backend-wayland` | Modular Wayland PipeWire capture, `libei` input, and D-Bus session negotiation (Portal & Mutter) |
-| `sh-server` | Backend-agnostic QUIC v1 server, pairing store, control RPCs, and video/audio pipeline |
+| `stream-host-core` | Core traits (`HostBackend`, `InputSink`), frame mailbox, HID-to-evdev mapping, and cursor wire encoding |
+| `stream-host-encode` | In-process `libavcodec` encoder (`VA-API`, `NVENC`, software), bitrate controller, and dynamic FEC controller |
+| `stream-host-audio` | Cross-distro PipeWire / PulseAudio 48 kHz Opus downlink (4+2 RS-FEC), virtual sink isolation, and microphone uplink |
+| `stream-host-x11` | Pure-Rust X11 capture, XRandR mode control, XTest input, and XFixes cursor tracking |
+| `stream-host-wayland` | Modular Wayland PipeWire capture, `libei` + Portal D-Bus input, and Mutter/Portal session negotiation |
+| `stream-host-server` | Backend-agnostic QUIC v1 server, pairing store, live revocation, and media pipeline |
 
 See [`docs/architecture.md`](docs/architecture.md) for crate boundaries, C module layout, and implementing custom backends.
+
+```bash
+# Run unit tests + hardware-free MockBackend end-to-end QUIC/video/input/revoke suite
+cargo test --workspace
+
+# Run real X11 backend integration tests under Xvfb
+STREAM_TEST_XVFB=1 xvfb-run -a -s "-screen 0 1280x720x24 +extension RANDR +extension XTEST +extension XFIXES" \
+  cargo test -p stream-host-x11 --test xvfb_integration
+```
 
 ## License
 

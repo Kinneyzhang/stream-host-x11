@@ -5,33 +5,33 @@
 ## Dependency Graph
 
 ```text
-stream-host-linux (CLI binary + feature selection)
- └── sh-server (QUIC v1 server, pairing, control RPC, media pacing)
-      ├── sh-types (traits, display descriptors, mailbox, HID->evdev, cursor framing)
-      ├── sh-encode (libavcodec NVENC/VA-API/software encoder + bitrate controller)
-      ├── sh-audio (optional: PipeWire/PulseAudio Opus audio + mic)
-      ├── sh-backend-x11 (optional: pure-Rust x11rb backend)
-      └── sh-backend-wayland (optional: PipeWire + libei + Portal/Mutter backend)
+stream-host-linux (CLI binary + feature selection + doctor)
+ └── stream-host-server (QUIC v1 server, pairing, live revoke, media pacing)
+      ├── stream-host-core (traits, display descriptors, mailbox, HID->evdev, cursor framing)
+      ├── stream-host-encode (libavcodec VA-API/NVENC/software encoder + bitrate & FEC controllers)
+      ├── stream-host-audio (optional: PipeWire/PulseAudio Opus audio, virtual sink, mic uplink)
+      ├── stream-host-x11 (optional: pure-Rust x11rb backend)
+      └── stream-host-wayland (optional: PipeWire + libei + Portal/Mutter backend)
 ```
 
 ## Implementing a Custom Backend
 
-`sh-server` has no compile-time dependency on X11 or Wayland. Any display or compositor backend can plug into the full QUIC server, pairing flow, encoder, FEC, and audio pipeline by implementing `sh_types::HostBackend` and `sh_types::InputSink`:
+`stream-host-server` has no compile-time dependency on X11 or Wayland. Any display or compositor backend can plug into the full QUIC server, pairing flow, encoder, dynamic FEC, and audio pipeline by implementing `stream_host_core::HostBackend` and `stream_host_core::InputSink`:
 
-1. Depend on `sh-types` and `sh-server`.
-2. Implement `HostBackend::query_displays` and `HostBackend::open_capture`, pushing BGRA frames into a `sh_types::FrameMailbox`.
+1. Depend on `stream-host-core` and `stream-host-server`.
+2. Implement `HostBackend::query_displays` and `HostBackend::open_capture`, pushing BGRA frames into a `stream_host_core::FrameMailbox`.
 3. Set `CaptureHandle::event_driven` to `true` for damage-driven sources (such as PipeWire) or `false` for polled sources (such as X11 MIT-SHM).
-4. Pass `Arc<dyn HostBackend>` into `sh_server::run_server`.
+4. Pass `Arc<dyn HostBackend>` into `stream_host_server::start_server` or `run_server`.
 
-## Standalone C Modules in `sh-backend-wayland`
+## Standalone C Modules in `stream-host-wayland`
 
-Native code under `crates/sh-backend-wayland/native/` is split into orthogonal C modules that can be embedded independently:
+Native code under `crates/stream-host-wayland/native/` is split into orthogonal C modules that can be embedded independently:
 
 | Module | Role |
 | --- | --- |
 | `pw_capture.{h,c}` | PipeWire video stream receiver and `SPA_META_Cursor` metadata extractor |
-| `ei_input.{h,c}` | `libei-1.0` sender client for pointer, button, scroll, and keyboard injection |
-| `dbus_common.{h,c}` | Shared D-Bus helpers for session paths and file descriptor handoff |
-| `dbus_mutter.{h,c}` | GNOME Mutter `ScreenCast` and `RemoteDesktop` D-Bus session setup |
-| `dbus_portal.{h,c}` | Standard `xdg-desktop-portal` `ScreenCast` and `RemoteDesktop` negotiation with restore token persistence |
-| `wayland_session.{h,c}` | Session coordinator binding a D-Bus negotiator to `pw_capture` and `ei_input` |
+| `ei_input.{h,c}` | `libei-1.0` sender client for pointer, button, scroll, keyboard, and multi-touch injection with multi-region matching |
+| `dbus_common.{h,c}` | Shared D-Bus helpers for session paths and variant encoding |
+| `dbus_mutter.{h,c}` | GNOME Mutter `ScreenCast` and `RemoteDesktop` D-Bus negotiation (`RecordMonitor` and on-demand `RecordVirtual`) |
+| `dbus_portal.{h,c}` | Standard `xdg-desktop-portal` negotiation with restore tokens, stream geometry extraction, and D-Bus `Notify*` input fallback |
+| `wayland_session.{h,c}` | Session coordinator binding a D-Bus negotiator to `pw_capture`, `ei_input`, and Portal fallback input |

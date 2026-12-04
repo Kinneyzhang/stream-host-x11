@@ -1001,68 +1001,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sh-audio"
-version = "0.1.0"
-dependencies = [
- "libloading",
- "quinn",
- "stream-wire",
- "tokio",
-]
-
-[[package]]
-name = "sh-backend-wayland"
-version = "0.1.0"
-dependencies = [
- "sh-types",
-]
-
-[[package]]
-name = "sh-backend-x11"
-version = "0.1.0"
-dependencies = [
- "sh-types",
- "x11rb",
-]
-
-[[package]]
-name = "sh-encode"
-version = "0.1.0"
-dependencies = [
- "sh-types",
-]
-
-[[package]]
-name = "sh-server"
-version = "0.1.0"
-dependencies = [
- "base64",
- "p256",
- "quinn",
- "rand 0.8.8",
- "rcgen",
- "rustls",
- "serde",
- "serde_json",
- "sh-audio",
- "sh-encode",
- "sh-types",
- "sha2",
- "stream-wire",
- "subtle",
- "tokio",
- "x509-parser",
- "zeroize",
-]
-
-[[package]]
-name = "sh-types"
-version = "0.1.0"
-dependencies = [
- "sha2",
-]
-
-[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1126,16 +1064,83 @@ dependencies = [
 ]
 
 [[package]]
+name = "stream-host-audio"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "quinn",
+ "stream-wire",
+ "tokio",
+]
+
+[[package]]
+name = "stream-host-core"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
+name = "stream-host-encode"
+version = "0.1.0"
+dependencies = [
+ "stream-host-core",
+]
+
+[[package]]
 name = "stream-host-linux"
 version = "0.1.0"
 dependencies = [
  "clap",
- "sh-backend-wayland",
- "sh-backend-x11",
- "sh-encode",
- "sh-server",
- "sh-types",
+ "serde",
+ "serde_json",
+ "stream-host-audio",
+ "stream-host-core",
+ "stream-host-encode",
+ "stream-host-server",
+ "stream-host-wayland",
+ "stream-host-x11",
  "tokio",
+]
+
+[[package]]
+name = "stream-host-server"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "libc",
+ "p256",
+ "quinn",
+ "rand 0.8.8",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "socket2",
+ "stream-host-audio",
+ "stream-host-core",
+ "stream-host-encode",
+ "stream-wire",
+ "subtle",
+ "tokio",
+ "x509-parser",
+ "zeroize",
+]
+
+[[package]]
+name = "stream-host-wayland"
+version = "0.1.0"
+dependencies = [
+ "stream-host-core",
+]
+
+[[package]]
+name = "stream-host-x11"
+version = "0.1.0"
+dependencies = [
+ "stream-host-core",
+ "x11rb",
 ]
 
 [[package]]

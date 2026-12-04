@@ -1,0 +1,10 @@
+[package]
+name = "stream-host-x11"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Pure-Rust X11 display, MIT-SHM capture, XTest input, and XFixes cursor backend (zero C headers)"
+
+[dependencies]
+stream-host-core = { path = "../stream-host-core" }
+x11rb = { version = "0.13", features = ["randr", "xtest", "xfixes", "shm"] }
