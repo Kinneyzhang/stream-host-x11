@@ -1,0 +1,9 @@
+[package]
+name = "sh-types"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Shared display, frame mailbox, cursor, HID keymap, and pluggable backend traits for stream-host-linux"
+
+[dependencies]
+sha2 = "0.10"

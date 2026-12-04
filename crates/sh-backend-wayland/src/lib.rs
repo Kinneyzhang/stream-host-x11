@@ -1,14 +1,14 @@
-//! Safe Rust wrapper around the universal Wayland backend (`native/wayland_backend.c`):
-//! - Session negotiation: universal xdg-desktop-portal (GNOME, KDE, Hyprland, Sway) +
-//!   headless GNOME Mutter (zero interactive consent popup)
-//! - Video + separate cursor capture via libpipewire-0.3 -> shared 1-frame `FrameMailbox`
-//! - Input injection via libei-1.0 (absolute pointer, buttons, discrete scroll, evdev keyboard)
+//! Modular Wayland backend implementing `sh_types::HostBackend` and `sh_types::InputSink`:
+//! - `native/pw_capture.{h,c}`: reusable PipeWire video + `SPA_META_Cursor` receiver
+//! - `native/ei_input.{h,c}`: reusable `libei-1.0` sender input injector
+//! - `native/dbus_mutter.{h,c}`: headless GNOME Mutter session negotiator (zero consent popup)
+//! - `native/dbus_portal.{h,c}`: universal `xdg-desktop-portal` negotiator (GNOME/KDE/Hyprland/Sway)
 
-use crate::capture::FrameMailbox;
-use crate::x11_backend::{X11Display, hid_to_evdev};
-use std::path::Path;
+use sh_types::{
+    CaptureHandle, CursorSender, DisplayInfo, FrameMailbox, HostBackend, InputSink, hid_to_evdev,
+};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::mpsc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaylandMode {
@@ -17,17 +17,37 @@ pub enum WaylandMode {
     Portal,
 }
 
+impl WaylandMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "wayland",
+            Self::Mutter => "wayland-mutter",
+            Self::Portal => "wayland-portal",
+        }
+    }
+}
+
+pub struct WaylandBackend {
+    mode: WaylandMode,
+    state_dir: PathBuf,
+}
+
+impl WaylandBackend {
+    pub fn new(mode: WaylandMode, state_dir: PathBuf) -> Self {
+        Self { mode, state_dir }
+    }
+}
+
 #[cfg(has_wayland)]
 mod imp {
     use super::*;
-    use crate::capture::CapturedFrame;
-    use crate::creds::sha256;
+    use sh_types::cursor::CursorBitmap;
+    use sh_types::{
+        CapturedFrame, CursorFrame, encode_cursor_notification, stable_display_id,
+    };
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
-    use stream_wire::reliable::Envelope;
-
-    const KIND_CURSOR_UPDATE: u16 = 0x0334;
-    const FLAG_NOTIFICATION: u16 = 4;
 
     #[repr(C)]
     struct ShWlSession {
@@ -143,10 +163,10 @@ mod imp {
 
     struct CallbackContext {
         mailbox: Arc<FrameMailbox>,
-        cursor_tx: Option<mpsc::Sender<Vec<u8>>>,
+        cursor_tx: Option<CursorSender>,
         wire_id: u32,
         min_frame_interval_us: u64,
-        last_frame_us: std::sync::atomic::AtomicU64,
+        last_frame_us: AtomicU64,
         epoch: Instant,
     }
 
@@ -164,13 +184,13 @@ mod imp {
         let ctx = unsafe { &*(userdata as *const CallbackContext) };
         if ctx.min_frame_interval_us > 0 {
             let now_us = ctx.epoch.elapsed().as_micros() as u64;
-            let prev = ctx.last_frame_us.load(std::sync::atomic::Ordering::Relaxed);
+            let prev = ctx.last_frame_us.load(Ordering::Relaxed);
             if prev != 0 && now_us.saturating_sub(prev) < ctx.min_frame_interval_us {
                 return;
             }
-            ctx.last_frame_us
-                .store(now_us, std::sync::atomic::Ordering::Relaxed);
+            ctx.last_frame_us.store(now_us, Ordering::Relaxed);
         }
+
         let w = width as usize;
         let h = height as usize;
         let tight_stride = w * 4;
@@ -223,76 +243,56 @@ mod imp {
             return;
         };
 
-        let mut payload = Vec::with_capacity(64);
-        payload.extend_from_slice(&ctx.wire_id.to_be_bytes());
-        payload.extend_from_slice(&src_w.max(1).to_be_bytes());
-        payload.extend_from_slice(&src_h.max(1).to_be_bytes());
-        payload.extend_from_slice(&x.to_be_bytes());
-        payload.extend_from_slice(&y.to_be_bytes());
-
-        if has_bitmap != 0 {
-            let orig_w = (bmp_w as u16).max(1);
-            let orig_h = (bmp_h as u16).max(1);
-            let (dw, dh, bytes) = if !bgra.is_null()
+        let hidden = [0u8; 4];
+        let bitmap = if has_bitmap != 0 {
+            if !bgra.is_null()
                 && bmp_w > 0
                 && bmp_h > 0
                 && bgra_len >= (bmp_w as usize) * (bmp_h as usize) * 4
             {
-                let raw = unsafe { std::slice::from_raw_parts(bgra, (bmp_w as usize) * (bmp_h as usize) * 4) };
-                downsample_bgra(raw, bmp_w as usize, bmp_h as usize, 96)
+                let raw = unsafe {
+                    std::slice::from_raw_parts(bgra, (bmp_w as usize) * (bmp_h as usize) * 4)
+                };
+                Some(CursorBitmap {
+                    logical_w: (bmp_w as u16).max(1),
+                    logical_h: (bmp_h as u16).max(1),
+                    hot_x,
+                    hot_y,
+                    bmp_w: bmp_w as usize,
+                    bmp_h: bmp_h as usize,
+                    bgra: raw,
+                })
             } else {
-                (1u16, 1u16, vec![0u8; 4])
-            };
-            payload.extend_from_slice(&orig_w.to_be_bytes());
-            payload.extend_from_slice(&orig_h.to_be_bytes());
-            payload.extend_from_slice(&hot_x.to_be_bytes());
-            payload.extend_from_slice(&hot_y.to_be_bytes());
-            payload.extend_from_slice(&dw.to_be_bytes());
-            payload.extend_from_slice(&dh.to_be_bytes());
-            payload.extend_from_slice(&bytes);
-        }
-
-        let mut frame = Vec::with_capacity(Envelope::SIZE + payload.len());
-        frame.extend_from_slice(
-            &Envelope {
-                kind: KIND_CURSOR_UPDATE,
-                flags: FLAG_NOTIFICATION,
-                payload_len: payload.len() as u32,
-                status: 0,
-                correlation: 0,
+                Some(CursorBitmap {
+                    logical_w: 1,
+                    logical_h: 1,
+                    hot_x: 0,
+                    hot_y: 0,
+                    bmp_w: 1,
+                    bmp_h: 1,
+                    bgra: &hidden,
+                })
             }
-            .encode(),
-        );
-        frame.extend_from_slice(&payload);
-        let _ = tx.try_send(frame);
-    }
-
-    fn downsample_bgra(src: &[u8], w: usize, h: usize, max_dim: usize) -> (u16, u16, Vec<u8>) {
-        if w <= max_dim && h <= max_dim {
-            return (w as u16, h as u16, src.to_vec());
-        }
-        let (dw, dh) = if w >= h {
-            (max_dim, ((h * max_dim) / w).max(1))
         } else {
-            (((w * max_dim) / h).max(1), max_dim)
+            None
         };
-        let mut out = Vec::with_capacity(dw * dh * 4);
-        for y in 0..dh {
-            let sy = (y * h) / dh;
-            for x in 0..dw {
-                let sx = (x * w) / dw;
-                let off = (sy * w + sx) * 4;
-                out.extend_from_slice(&src[off..off + 4]);
-            }
-        }
-        (dw as u16, dh as u16, out)
+
+        let frame = encode_cursor_notification(&CursorFrame {
+            wire_id: ctx.wire_id,
+            src_w,
+            src_h,
+            x,
+            y,
+            bitmap,
+        });
+        tx(frame);
     }
 
     pub fn is_available(mode: WaylandMode) -> bool {
         unsafe { sh_wl_is_available(mode_to_c(mode)) != 0 }
     }
 
-    pub fn query_displays(mode: WaylandMode, host_id: &[u8; 16]) -> Result<Vec<X11Display>, String> {
+    pub fn query_displays(mode: WaylandMode, host_id: &[u8; 16]) -> Result<Vec<DisplayInfo>, String> {
         let mut raw = [ShWlDisplayInfo::default(); 8];
         let mut err = [0 as c_char; 256];
         let n = unsafe {
@@ -312,12 +312,8 @@ mod imp {
             let name = unsafe { CStr::from_ptr(item.name.as_ptr()) }
                 .to_string_lossy()
                 .into_owned();
-            let mut id_in = Vec::with_capacity(16 + name.len());
-            id_in.extend_from_slice(host_id);
-            id_in.extend_from_slice(name.as_bytes());
-            let id: [u8; 16] = sha256(&id_in)[..16].try_into().unwrap();
-            out.push(X11Display {
-                id,
+            out.push(DisplayInfo {
+                id: stable_display_id(host_id, &name),
                 name,
                 width: item.width.max(1),
                 height: item.height.max(1),
@@ -341,6 +337,7 @@ mod imp {
     unsafe impl Sync for WaylandSession {}
 
     impl WaylandSession {
+        #[allow(clippy::too_many_arguments)]
         pub fn open(
             mode: WaylandMode,
             connector: &str,
@@ -349,15 +346,13 @@ mod imp {
             target_fps: u32,
             wire_id: u32,
             mailbox: Arc<FrameMailbox>,
-            cursor_tx: Option<mpsc::Sender<Vec<u8>>>,
+            cursor_tx: Option<CursorSender>,
         ) -> Result<Self, String> {
             let c_conn = CString::new(connector).map_err(|_| "invalid connector name")?;
             let token_path = state_dir.join("portal-restore-token");
             let c_tok = CString::new(token_path.to_string_lossy().as_ref())
                 .map_err(|_| "invalid token path")?;
 
-            // Gate PipeWire delivery when the client negotiated a lower FPS (e.g. 30 fps on WAN)
-            // so 60 Hz monitor damage never sends 2x target bitrate. Allow 2.5 ms jitter margin.
             let min_frame_interval_us = if target_fps > 0 && target_fps < 55 {
                 (1_000_000u64 / u64::from(target_fps)).saturating_sub(2_500)
             } else {
@@ -368,7 +363,7 @@ mod imp {
                 cursor_tx,
                 wire_id,
                 min_frame_interval_us,
-                last_frame_us: std::sync::atomic::AtomicU64::new(0),
+                last_frame_us: AtomicU64::new(0),
                 epoch: Instant::now(),
             }));
 
@@ -393,16 +388,18 @@ mod imp {
             }
             Ok(Self { raw, cb_ctx: ctx })
         }
+    }
 
-        pub fn move_pointer(&self, nx: u16, ny: u16) {
+    impl InputSink for WaylandSession {
+        fn move_pointer(&self, nx: u16, ny: u16) {
             unsafe { sh_wl_input_pointer_abs(self.raw, nx, ny) };
         }
 
-        pub fn pointer_button(&self, nx: u16, ny: u16, proto_btn: u8, pressed: bool) {
+        fn pointer_button(&self, nx: u16, ny: u16, proto_btn: u8, pressed: bool) {
             unsafe { sh_wl_input_button(self.raw, nx, ny, proto_btn, if pressed { 1 } else { 0 }) };
         }
 
-        pub fn scroll(&self, at: Option<(u16, u16)>, vertical: i16, horizontal: i16) {
+        fn scroll(&self, at: Option<(u16, u16)>, vertical: i16, horizontal: i16) {
             let (has_pos, nx, ny) = match at {
                 Some((x, y)) => (1, x, y),
                 None => (0, 0, 0),
@@ -410,14 +407,14 @@ mod imp {
             unsafe { sh_wl_input_scroll(self.raw, has_pos, nx, ny, vertical, horizontal) };
         }
 
-        pub fn key(&self, usage_page: u16, usage: u16, pressed: bool) {
+        fn key(&self, usage_page: u16, usage: u16, pressed: bool) {
             let Some(evdev) = hid_to_evdev(usage_page, usage) else {
                 return;
             };
             unsafe { sh_wl_input_key(self.raw, evdev, if pressed { 1 } else { 0 }) };
         }
 
-        pub fn release_all(&self) {
+        fn release_all(&self) {
             unsafe { sh_wl_input_release_all(self.raw) };
         }
     }
@@ -425,7 +422,6 @@ mod imp {
     impl Drop for WaylandSession {
         fn drop(&mut self) {
             if !self.raw.is_null() {
-                // Stops PipeWire thread loop synchronously before freeing cb_ctx.
                 unsafe { sh_wl_session_close(self.raw) };
                 self.raw = std::ptr::null_mut();
             }
@@ -445,7 +441,7 @@ mod imp {
         false
     }
 
-    pub fn query_displays(_mode: WaylandMode, _host_id: &[u8; 16]) -> Result<Vec<X11Display>, String> {
+    pub fn query_displays(_mode: WaylandMode, _host_id: &[u8; 16]) -> Result<Vec<DisplayInfo>, String> {
         Err("Wayland backend not compiled in (install libpipewire-0.3-dev, libei-dev, libdbus-1-dev)".into())
     }
 
@@ -461,19 +457,79 @@ mod imp {
             _target_fps: u32,
             _wire_id: u32,
             _mailbox: Arc<FrameMailbox>,
-            _cursor_tx: Option<mpsc::Sender<Vec<u8>>>,
+            _cursor_tx: Option<CursorSender>,
         ) -> Result<Self, String> {
             Err("Wayland backend not compiled in (install libpipewire-0.3-dev, libei-dev, libdbus-1-dev)".into())
         }
+    }
 
-        pub fn move_pointer(&self, _nx: u16, _ny: u16) {}
-        pub fn pointer_button(&self, _nx: u16, _ny: u16, _proto_btn: u8, _pressed: bool) {}
-        pub fn scroll(&self, _at: Option<(u16, u16)>, _vertical: i16, _horizontal: i16) {}
-        pub fn key(&self, _usage_page: u16, _usage: u16, _pressed: bool) {
+    impl InputSink for WaylandSession {
+        fn move_pointer(&self, _nx: u16, _ny: u16) {}
+        fn pointer_button(&self, _nx: u16, _ny: u16, _proto_btn: u8, _pressed: bool) {}
+        fn scroll(&self, _at: Option<(u16, u16)>, _vertical: i16, _horizontal: i16) {}
+        fn key(&self, _usage_page: u16, _usage: u16, _pressed: bool) {
             let _ = hid_to_evdev(0, 0);
         }
-        pub fn release_all(&self) {}
+        fn release_all(&self) {}
     }
 }
 
 pub use imp::{WaylandSession, is_available, query_displays};
+
+struct WaylandGuard {
+    mailbox: Arc<FrameMailbox>,
+    session: Arc<WaylandSession>,
+}
+
+impl Drop for WaylandGuard {
+    fn drop(&mut self) {
+        self.session.release_all();
+        self.mailbox.close();
+    }
+}
+
+impl HostBackend for WaylandBackend {
+    fn name(&self) -> &'static str {
+        self.mode.name()
+    }
+
+    fn query_displays(&self, host_id: &[u8; 16]) -> Result<Vec<DisplayInfo>, String> {
+        query_displays(self.mode, host_id)
+    }
+
+    fn open_capture(
+        &self,
+        display: &DisplayInfo,
+        wire_id: u32,
+        target_fps: u32,
+        ext_cursor: bool,
+        can_send_input: bool,
+        cursor_tx: Option<CursorSender>,
+    ) -> Result<CaptureHandle, String> {
+        let mailbox = FrameMailbox::new();
+        let sess = Arc::new(WaylandSession::open(
+            self.mode,
+            &display.name,
+            &self.state_dir,
+            ext_cursor,
+            target_fps,
+            wire_id,
+            mailbox.clone(),
+            if ext_cursor { cursor_tx } else { None },
+        )?);
+        let input: Option<Arc<dyn InputSink>> = if can_send_input {
+            Some(sess.clone())
+        } else {
+            None
+        };
+        Ok(CaptureHandle {
+            mailbox: mailbox.clone(),
+            event_driven: true,
+            input,
+            _guard: Box::new(WaylandGuard {
+                mailbox,
+                session: sess,
+            }),
+        })
+    }
+}

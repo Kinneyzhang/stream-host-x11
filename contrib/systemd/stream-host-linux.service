@@ -1,0 +1,15 @@
+[Unit]
+Description=stream-host-linux (QUIC v1 remote desktop host)
+After=graphical-session.target pipewire.service
+Wants=pipewire.service
+
+[Service]
+Type=simple
+# Default uses --backend auto (Wayland when WAYLAND_DISPLAY is active, else X11 :0)
+# and --encoder auto (VA-API -> NVENC -> software x264/x265).
+ExecStart=%h/.local/bin/stream-host-linux serve --bind 0.0.0.0:47990 --backend auto --encoder auto
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

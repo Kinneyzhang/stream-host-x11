@@ -1,7 +1,6 @@
-//! QUIC congestion-aware dynamic bitrate controller (modeled on 0WD0/stream-host/src/bitrate.rs)
-//! using `quinn::Connection::stats()` RTT inflation, packet loss, and congestion events.
+//! Transport-agnostic congestion-aware dynamic bitrate controller driven by `PathMetrics`.
 
-use quinn::Connection;
+use sh_types::PathMetrics;
 use std::time::{Duration, Instant};
 
 pub struct BitrateController {
@@ -50,15 +49,13 @@ impl BitrateController {
         }
     }
 
-    /// Periodically sample QUIC path stats (every 500 ms) and return a new target bitrate when needed.
-    pub fn poll(&mut self, conn: &Connection, fec_pct: u8, has_audio: bool) -> Option<u32> {
+    /// Periodically sample transport path metrics (every 500 ms) and return a new target bitrate when needed.
+    pub fn poll(&mut self, path: &PathMetrics, fec_pct: u8, has_audio: bool) -> Option<u32> {
         if self.last_sample.elapsed() < Duration::from_millis(500) {
             return None;
         }
         self.last_sample = Instant::now();
 
-        let stats = conn.stats();
-        let path = stats.path;
         if !self.initialized {
             self.prev_sent = path.sent_packets;
             self.prev_lost = path.lost_packets;
@@ -75,21 +72,16 @@ impl BitrateController {
         self.prev_cong = path.congestion_events;
 
         if delta_sent < 30 {
-            // Static / app-limited desktop: do not ratchet bitrate down or up on idle silence.
             return None;
         }
 
         let rtt_s = path.rtt.as_secs_f64().max(0.001);
         let queue_delay = path.rtt.saturating_sub(path.min_rtt);
-        // Public broadband/Wi-Fi paths routinely exhibit 20-45 ms RTT jitter with zero loss.
-        // Only treat path as congested on real packet loss >= 3% or sustained bufferbloat > 80 ms.
         let loss_congested = delta_lost.saturating_mul(100) >= delta_sent.saturating_mul(3);
         let delay_congested =
             queue_delay > Duration::from_millis(80) && queue_delay.as_secs_f64() > rtt_s * 0.55;
         let congested = loss_congested || delay_congested;
 
-        // Only trust cwnd bandwidth estimate when actually sending at significant rate (>= 60 pkts/500ms);
-        // otherwise use a simple multiplicative decrease (20%) to avoid app-limited cwnd collapse.
         let budget_kbps = if delta_sent >= 60 {
             let cwnd_kbps = (path.cwnd as f64 * 8.0) / (rtt_s * 1000.0);
             let audio_reserve = if has_audio { 160.0 } else { 0.0 };
@@ -120,8 +112,6 @@ impl BitrateController {
             self.healthy_streak = 0;
             let boost = (self.current_kbps / 4).max(250);
             let raised = (self.current_kbps + boost).min(self.ceiling_kbps);
-            // Snap cleanly to ceiling when within 15% so NVENC doesn't pay a second reconfig IDR
-            // for a tiny final step (e.g., 2062 -> 2200 kbps).
             if raised.saturating_mul(100) >= self.ceiling_kbps.saturating_mul(85) {
                 self.ceiling_kbps
             } else {
@@ -132,7 +122,6 @@ impl BitrateController {
         if next == self.current_kbps {
             return None;
         }
-        // Avoid noisy reconfigurations (<20%, which trigger NVENC reconfig IDR) unless hitting bounds.
         let diff = next.abs_diff(self.current_kbps);
         if diff * 100 < self.current_kbps * 20 && next != self.ceiling_kbps && next != self.floor_kbps
         {
@@ -153,12 +142,10 @@ mod tests {
         assert_eq!(bc.current_kbps(), 2200);
         let dropped = bc.step(true, 1500).expect("must reduce on congestion");
         assert_eq!(dropped, 1500);
-        // Needs 10 clean intervals before ramping back up.
         for _ in 0..9 {
             assert_eq!(bc.step(false, 4000), None);
         }
         let up = bc.step(false, 4000).expect("must recover after 10 healthy intervals");
-        // 1500 -> +375 = 1875 >= 85% of 2200 -> snaps directly to ceiling 2200 in one step.
         assert_eq!(up, 2200);
     }
 

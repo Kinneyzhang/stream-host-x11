@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            clang \
+            libavcodec-dev \
+            libavutil-dev \
+            libswscale-dev \
+            libpipewire-0.3-dev \
+            libei-dev \
+            libdbus-1-dev
+      - name: Check default workspace (X11 + Wayland + audio)
+        run: cargo test --workspace
+      - name: Check X11-only feature set
+        run: cargo check --no-default-features --features x11,audio
+      - name: Check Wayland-only feature set
+        run: cargo check --no-default-features --features wayland,audio
+      - name: Check minimal headless X11 without audio
+        run: cargo check --no-default-features --features x11

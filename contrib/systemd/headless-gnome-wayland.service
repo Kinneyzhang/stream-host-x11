@@ -1,0 +1,18 @@
+[Unit]
+Description=Headless GNOME Wayland compositor (Mutter virtual monitor) for stream-host-linux
+After=dbus.socket pipewire.service
+Wants=dbus.socket pipewire.service
+
+[Service]
+Type=simple
+Environment=XDG_SESSION_TYPE=wayland
+Environment=XDG_CURRENT_DESKTOP=GNOME
+# Requires real DRM/KMS access for GPU-accelerated compositing (on NVIDIA hosts ensure
+# `nvidia-drm.modeset=1` and user membership in the `video` / `render` groups).
+ExecStart=/usr/bin/gnome-shell --wayland --headless --no-x11 --virtual-monitor 2560x1600@60 --wayland-display wayland-0
+ExecStartPost=/bin/sh -c 'sleep 2 && dbus-update-activation-environment --systemd WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=GNOME'
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

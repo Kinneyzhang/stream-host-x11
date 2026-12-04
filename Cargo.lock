@@ -1001,6 +1001,68 @@ dependencies = [
 ]
 
 [[package]]
+name = "sh-audio"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "quinn",
+ "stream-wire",
+ "tokio",
+]
+
+[[package]]
+name = "sh-backend-wayland"
+version = "0.1.0"
+dependencies = [
+ "sh-types",
+]
+
+[[package]]
+name = "sh-backend-x11"
+version = "0.1.0"
+dependencies = [
+ "sh-types",
+ "x11rb",
+]
+
+[[package]]
+name = "sh-encode"
+version = "0.1.0"
+dependencies = [
+ "sh-types",
+]
+
+[[package]]
+name = "sh-server"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "p256",
+ "quinn",
+ "rand 0.8.8",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sh-audio",
+ "sh-encode",
+ "sh-types",
+ "sha2",
+ "stream-wire",
+ "subtle",
+ "tokio",
+ "x509-parser",
+ "zeroize",
+]
+
+[[package]]
+name = "sh-types"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1064,32 +1126,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "stream-host-x11"
+name = "stream-host-linux"
 version = "0.1.0"
 dependencies = [
- "base64",
  "clap",
- "libloading",
- "p256",
- "quinn",
- "rand 0.8.8",
- "rcgen",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "stream-wire",
- "subtle",
+ "sh-backend-wayland",
+ "sh-backend-x11",
+ "sh-encode",
+ "sh-server",
+ "sh-types",
  "tokio",
- "x11rb",
- "x509-parser",
- "zeroize",
 ]
 
 [[package]]
 name = "stream-wire"
 version = "0.1.0"
-source = "git+https://github.com/0WD0/stream-wire?rev=527f1353d6965271c166dcf88aa92548135b8b69#527f1353d6965271c166dcf88aa92548135b8b69"
+source = "git+https://github.com/gegenbild/stream-wire?rev=527f1353d6965271c166dcf88aa92548135b8b69#527f1353d6965271c166dcf88aa92548135b8b69"
 
 [[package]]
 name = "strsim"

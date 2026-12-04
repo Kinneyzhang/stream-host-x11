@@ -1,7 +1,7 @@
 //! PipeWire / PulseAudio audio capture & optional microphone playback using runtime-loaded
 //! libopus.so.0 (via libloading, zero compile-time C headers).
 //!
-//! Downlink audio format (matching 0WD0/stream-host):
+//! Downlink audio format (matching `gegenbild/stream-*` v1):
 //! - 48 kHz stereo s16le via `parec` from default sink `.monitor`
 //! - 4 × 5 ms (240 stereo frames) Opus Restricted LowDelay CBR 96 kbps packets per 20 ms block
 //! - 4 data shards (ch 3) + 2 Cauchy RS parity shards (ch 4) over QUIC datagrams

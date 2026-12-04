@@ -1,23 +1,16 @@
-//! Standalone X11 + Intel VA-API + PipeWire remote desktop host speaking the 0WD0/stream-* v1
-//! QUIC protocol (interoperable with StreamClient.app and 0WD0/stream-client-android).
-
-mod audio_pw;
-mod bitrate;
-mod capture;
-mod creds;
-mod encoder;
-mod server;
-mod video_vaapi;
-mod wayland_backend;
-mod x11_backend;
+//! Thin CLI composing `sh-server` with pluggable Linux display backends (`sh-backend-x11`,
+//! `sh-backend-wayland`), in-process hardware/software encoding (`sh-encode`), and PipeWire audio
+//! (`sh-audio`) for the `gegenbild/stream-*` v1 QUIC remote desktop protocol.
 
 use clap::{Parser, Subcommand, ValueEnum};
-use creds::{CredentialStore, format_uuid};
-use server::{DisplayBackend, HostConfig};
+use sh_encode::VideoEncoder;
+use sh_server::{CredentialStore, HostConfig, format_uuid, run_server};
+use sh_types::HostBackend;
+use std::io::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use video_vaapi::VideoEncoder;
-use wayland_backend::WaylandMode;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum EncoderArg {
@@ -37,7 +30,11 @@ enum BackendArg {
 }
 
 #[derive(Parser)]
-#[command(name = "stream-host-x11", version, about = "Linux X11 + Wayland QUIC remote desktop host for 0WD0/stream-* v1 (VA-API / NVENC / x264-x265)")]
+#[command(
+    name = "stream-host-linux",
+    version,
+    about = "General Linux (X11 + Wayland) QUIC v1 remote desktop host for gegenbild/stream-*"
+)]
 struct Cli {
     /// Directory storing host identity, TLS cert/key, invitations, and enrolled clients.
     #[arg(long, global = true, default_value = "~/.local/state/stream-host")]
@@ -56,7 +53,8 @@ enum Commands {
         bind: SocketAddr,
 
         /// Display & capture backend: auto (Wayland if WAYLAND_DISPLAY is active, else X11),
-        /// x11 (MIT-SHM + XTest), wayland (auto Mutter/Portal), mutter (headless GNOME), portal (universal xdg-desktop-portal).
+        /// x11 (MIT-SHM + XTest), wayland (auto Mutter/Portal), mutter (headless GNOME),
+        /// portal (universal xdg-desktop-portal).
         #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
         backend: BackendArg,
 
@@ -102,15 +100,17 @@ enum Commands {
         /// Restrict client to view-only (disallow keyboard/mouse input).
         #[arg(long, default_value_t = false)]
         view_only: bool,
+
+        /// Render a terminal QR code via `qrencode` in addition to printing the URI.
+        #[arg(long, default_value_t = false)]
+        qr: bool,
     },
 
     /// List enrolled client credentials.
     List,
 
     /// Revoke an enrolled client by principal UUID (with or without dashes).
-    Revoke {
-        principal: String,
-    },
+    Revoke { principal: String },
 
     /// Show host UUID, SPKI SHA-256 pin, and enrolled client count.
     Info,
@@ -145,7 +145,108 @@ fn default_host_name() -> String {
             return name.to_owned();
         }
     }
-    std::env::var("HOSTNAME").unwrap_or_else(|_| "stream-host-x11".to_owned())
+    std::env::var("HOSTNAME").unwrap_or_else(|_| "stream-host-linux".to_owned())
+}
+
+fn build_backend(
+    arg: BackendArg,
+    display_env: String,
+    auto_mode: bool,
+    state_dir: &Path,
+) -> Result<Arc<dyn HostBackend>, String> {
+    #[cfg(not(feature = "x11"))]
+    let _ = (&display_env, auto_mode);
+    #[cfg(not(feature = "wayland"))]
+    let _ = state_dir;
+
+    match arg {
+        BackendArg::X11 => {
+            #[cfg(feature = "x11")]
+            {
+                Ok(Arc::new(sh_backend_x11::X11Backend::new(
+                    display_env,
+                    auto_mode,
+                )))
+            }
+            #[cfg(not(feature = "x11"))]
+            {
+                Err("X11 backend disabled at compile time (rebuild with --features x11)".into())
+            }
+        }
+        BackendArg::Wayland | BackendArg::Mutter | BackendArg::Portal => {
+            #[cfg(feature = "wayland")]
+            {
+                let mode = match arg {
+                    BackendArg::Mutter => sh_backend_wayland::WaylandMode::Mutter,
+                    BackendArg::Portal => sh_backend_wayland::WaylandMode::Portal,
+                    _ => sh_backend_wayland::WaylandMode::Auto,
+                };
+                Ok(Arc::new(sh_backend_wayland::WaylandBackend::new(
+                    mode,
+                    state_dir.to_path_buf(),
+                )))
+            }
+            #[cfg(not(feature = "wayland"))]
+            {
+                Err(
+                    "Wayland backend disabled at compile time (rebuild with --features wayland)"
+                        .into(),
+                )
+            }
+        }
+        BackendArg::Auto => {
+            #[cfg(feature = "wayland")]
+            {
+                if std::env::var_os("WAYLAND_DISPLAY").is_some()
+                    && sh_backend_wayland::is_available(sh_backend_wayland::WaylandMode::Auto)
+                {
+                    return Ok(Arc::new(sh_backend_wayland::WaylandBackend::new(
+                        sh_backend_wayland::WaylandMode::Auto,
+                        state_dir.to_path_buf(),
+                    )));
+                }
+            }
+            #[cfg(feature = "x11")]
+            {
+                Ok(Arc::new(sh_backend_x11::X11Backend::new(
+                    display_env,
+                    auto_mode,
+                )))
+            }
+            #[cfg(all(not(feature = "x11"), feature = "wayland"))]
+            {
+                Ok(Arc::new(sh_backend_wayland::WaylandBackend::new(
+                    sh_backend_wayland::WaylandMode::Auto,
+                    state_dir.to_path_buf(),
+                )))
+            }
+            #[cfg(all(not(feature = "x11"), not(feature = "wayland")))]
+            {
+                Err("no display backend enabled (enable x11 or wayland Cargo feature)".into())
+            }
+        }
+    }
+}
+
+fn print_terminal_qr(uri: &str) {
+    match Command::new("qrencode")
+        .args(["-t", "ANSIUTF8", "-m", "1"])
+        .stdin(Stdio::piped())
+        .spawn()
+    {
+        Ok(mut child) => {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(uri.as_bytes());
+            }
+            let _ = child.wait();
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("tip: install `qrencode` to display terminal QR codes (e.g. apt install qrencode)");
+        }
+        Err(e) => {
+            eprintln!("qrencode failed: {e}");
+        }
+    }
 }
 
 #[tokio::main]
@@ -177,33 +278,22 @@ async fn main() {
                 EncoderArg::Nvenc => VideoEncoder::Nvenc,
                 EncoderArg::Software => VideoEncoder::Software,
             };
-            let resolved_backend = match backend {
-                BackendArg::X11 => DisplayBackend::X11,
-                BackendArg::Wayland => DisplayBackend::Wayland(WaylandMode::Auto),
-                BackendArg::Mutter => DisplayBackend::Wayland(WaylandMode::Mutter),
-                BackendArg::Portal => DisplayBackend::Wayland(WaylandMode::Portal),
-                BackendArg::Auto => {
-                    if std::env::var_os("WAYLAND_DISPLAY").is_some()
-                        && wayland_backend::is_available(WaylandMode::Auto)
-                    {
-                        DisplayBackend::Wayland(WaylandMode::Auto)
-                    } else {
-                        DisplayBackend::X11
+            let resolved_backend =
+                match build_backend(backend, display, !no_mode_switch, &state_dir) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("backend error: {e}");
+                        std::process::exit(1);
                     }
-                }
-            };
+                };
             let cfg = HostConfig {
                 bind,
-                backend: resolved_backend,
-                display_env: display,
-                state_dir: state_dir.clone(),
                 host_name: name.unwrap_or_else(default_host_name),
                 fec_pct: fec.min(25),
                 enable_audio: !no_audio,
-                auto_mode: !no_mode_switch,
                 encoder: resolved_encoder,
             };
-            if let Err(e) = server::run_server(store, cfg).await {
+            if let Err(e) = run_server(store, cfg, resolved_backend).await {
                 eprintln!("server error: {e}");
                 std::process::exit(1);
             }
@@ -213,8 +303,14 @@ async fn main() {
             port,
             ttl,
             view_only,
+            qr,
         } => match store.create_invitation(host.as_deref(), port, ttl, view_only) {
-            Ok(uri) => println!("{uri}"),
+            Ok(uri) => {
+                println!("{uri}");
+                if qr {
+                    print_terminal_qr(&uri);
+                }
+            }
             Err(e) => {
                 eprintln!("invite error: {e}");
                 std::process::exit(1);
@@ -242,7 +338,10 @@ async fn main() {
             Ok(id) => match store.revoke_client(&id) {
                 Ok(true) => println!("Revoked {}", format_uuid(&id)),
                 Ok(false) => {
-                    eprintln!("Principal not found or already revoked: {}", format_uuid(&id));
+                    eprintln!(
+                        "Principal not found or already revoked: {}",
+                        format_uuid(&id)
+                    );
                     std::process::exit(1);
                 }
                 Err(e) => {

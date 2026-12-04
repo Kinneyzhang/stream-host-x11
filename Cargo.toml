@@ -1,24 +1,32 @@
-[package]
-name = "stream-host-x11"
-version = "0.1.0"
-edition = "2024"
-publish = false
+[workspace]
+members = ["crates/*", "."]
+resolver = "2"
 
-[dependencies]
-stream-wire = { git = "https://github.com/0WD0/stream-wire", rev = "527f1353d6965271c166dcf88aa92548135b8b69" }
+[workspace.dependencies]
+stream-wire = { git = "https://github.com/gegenbild/stream-wire", rev = "527f1353d6965271c166dcf88aa92548135b8b69" }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "process", "io-util", "signal", "macros"] }
+
+[package]
+name = "stream-host-linux"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "General Linux (X11 + Wayland) QUIC v1 remote desktop host for gegenbild/stream-*"
+publish = false
+
+[features]
+default = ["x11", "wayland", "audio"]
+x11 = ["dep:sh-backend-x11"]
+wayland = ["dep:sh-backend-wayland"]
+audio = ["sh-server/audio"]
+
+[dependencies]
+sh-types = { path = "crates/sh-types" }
+sh-encode = { path = "crates/sh-encode" }
+sh-server = { path = "crates/sh-server", default-features = false }
+sh-backend-x11 = { path = "crates/sh-backend-x11", optional = true }
+sh-backend-wayland = { path = "crates/sh-backend-wayland", optional = true }
+tokio = { workspace = true }
 clap = { version = "4", features = ["derive"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-rcgen = "0.13"
-p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
-sha2 = "0.10"
-base64 = "0.22"
-rand = "0.8"
-subtle = "2"
-x509-parser = "0.16"
-zeroize = "1"
-x11rb = { version = "0.13", features = ["randr", "xtest", "xfixes", "shm", "damage"] }
-libloading = "0.8"

@@ -1,7 +1,48 @@
 //! Safe Rust wrapper around the in-process libavcodec + libswscale native encoder
-//! (`native/libav_encoder.c`), providing 0 ms in-place IDR injection and live bitrate reconfig.
+//! (`native/libav_encoder.c`), providing 0 ms in-place IDR injection, multi-thread swscale,
+//! and live bitrate reconfiguration without subprocess overhead.
 
-use crate::video_vaapi::VideoEncoder;
+pub mod bitrate;
+
+pub use bitrate::BitrateController;
+
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoEncoder {
+    Vaapi,
+    Nvenc,
+    Software,
+}
+
+impl VideoEncoder {
+    pub fn label(self, codec: u16) -> &'static str {
+        let hevc = codec == 2;
+        match self {
+            Self::Vaapi => if hevc { "hevc_vaapi" } else { "h264_vaapi" },
+            Self::Nvenc => if hevc { "hevc_nvenc" } else { "h264_nvenc" },
+            Self::Software => if hevc { "libx265" } else { "libx264" },
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Vaapi => "vaapi",
+            Self::Nvenc => "nvenc",
+            Self::Software => "software",
+        }
+    }
+
+    pub fn auto_detect() -> Self {
+        if Path::new("/dev/dri/renderD128").exists() && probe_backend(Self::Vaapi, 1) {
+            return Self::Vaapi;
+        }
+        if Path::new("/dev/nvidia0").exists() && probe_backend(Self::Nvenc, 1) {
+            return Self::Nvenc;
+        }
+        Self::Software
+    }
+}
 
 pub struct EncodedAccessUnit {
     pub data: Vec<u8>,
