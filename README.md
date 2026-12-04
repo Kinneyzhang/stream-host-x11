@@ -1,120 +1,135 @@
 # stream-host-linux
 
-General-purpose Linux remote desktop host speaking the [`gegenbild/stream-wire`](https://github.com/gegenbild/stream-wire) v1 QUIC protocol. Interoperates with [`gegenbild/stream-client-macos`](https://github.com/gegenbild/stream-client-macos) and [`gegenbild/stream-client-android`](https://github.com/gegenbild/stream-client-android).
+[![CI](https://github.com/gegenbild/stream-host-linux/actions/workflows/ci.yml/badge.svg)](https://github.com/gegenbild/stream-host-linux/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-## Scope & Ecosystem Position
+General-purpose Linux remote desktop host implementing the [`gegenbild/stream-wire`](https://github.com/gegenbild/stream-wire) v1 QUIC protocol. Compatible with [`gegenbild/stream-client-macos`](https://github.com/gegenbild/stream-client-macos) and [`gegenbild/stream-client-android`](https://github.com/gegenbild/stream-client-android).
 
-Within the `gegenbild` organization:
+For native `niri` compositor integration, see [`gegenbild/stream-host-niri`](https://github.com/gegenbild/stream-host-niri).
 
-- **`gegenbild/stream-host-niri`** integrates directly with the `niri` Wayland compositor internals.
-- **`gegenbild/stream-host-linux`** (this repository) targets general Linux desktop and headless server environments across **X11** (`MIT-SHM` + `XRandR` + `XTest` + `XFixes`) and **Wayland** (`PipeWire` + `libei` via universal `xdg-desktop-portal` or zero-prompt headless GNOME Mutter D-Bus).
+## Features
 
-## Workspace Architecture
+- **X11 and Wayland support**: Captures displays and injects input on Xorg (`XRandR`, `MIT-SHM`, `XTest`, `XFixes`) and Wayland (`PipeWire`, `libei`) via universal `xdg-desktop-portal` or headless GNOME Mutter.
+- **Hardware and software encoding**: Encodes H.264 and HEVC in-process via `libavcodec` (`NVENC`, `VA-API`, `libx264`, `libx265`) with adaptive bitrate control and forward error correction (`RS-FEC`).
+- **Separate cursor channel**: Streams cursor shape and position over the `EXT_CURSOR` extension on both X11 and Wayland.
+- **Bidirectional audio**: Streams 48 kHz stereo Opus desktop audio with 4+2 RS-FEC and accepts 48 kHz mono Opus microphone uplink via PipeWire or PulseAudio.
+- **QUIC transport and pairing**: Supports P-256 single-use pairing invitations (with optional terminal QR codes), TLS 1.3 0-RTT reconnection, and live resolution/frame-rate switching.
 
-The repository is structured as a unidirectional Cargo workspace so individual Linux capture, input, encoding, audio, or server layers can be reused independently across different desktop environments and compositors:
+## Requirements
 
-```text
-stream-host-linux (thin CLI + feature wiring)
- └── sh-server (QUIC v1 + pairing + control RPC + media pacing; backend-agnostic)
-      ├── sh-types (zero-C core traits: HostBackend, InputSink, FrameMailbox, HID->evdev, cursor wire)
-      ├── sh-encode (in-process libavcodec NVENC / VA-API / x264-x265 + congestion bitrate controller)
-      ├── sh-audio (optional: PipeWire/PulseAudio 48 kHz Opus downlink w/ 4+2 RS-FEC + mic uplink)
-      ├── sh-backend-x11 (optional: pure-Rust x11rb XRandR + MIT-SHM + XTest + XFixes; zero C headers)
-      └── sh-backend-wayland (optional: modular C primitives + Rust HostBackend)
-           ├── native/pw_capture.{h,c}    # PipeWire video + SPA_META_Cursor receiver
-           ├── native/ei_input.{h,c}      # libei-1.0 sender input injector
-           ├── native/dbus_mutter.{h,c}   # Headless GNOME Mutter D-Bus negotiator
-           ├── native/dbus_portal.{h,c}   # Universal xdg-desktop-portal negotiator
-           └── native/wayland_session.{h,c}
-```
-
-### Reusing Crates in Custom Hosts
-
-- Implement `sh_types::HostBackend` and `sh_types::InputSink` for any custom Linux compositor or KMS capture pipeline, then pass `Arc<dyn HostBackend>` directly into `sh_server::run_server`.
-- Reuse `sh-encode` standalone for low-latency BGRA-to-H.264/HEVC encoding (adaptive multi-threaded `libswscale` BT.709 NV12 conversion, VA-API, NVENC, and zero-latency software x264/x265) with its transport-agnostic `BitrateController`.
-- Reuse `sh-backend-wayland/native/pw_capture.{h,c}` and `ei_input.{h,c}` directly from C or Rust in other Wayland streaming tools.
-
-## Features & Build Matrix
-
-Cargo features on the root crate (default enables all):
-
-| Feature | Default | Dependencies | Use Case |
-| --- | --- | --- | --- |
-| `x11` | yes | Pure Rust (`x11rb`) | Xorg desktops, virtual Xorg (`dummy` driver), Debian/Ubuntu LTS |
-| `wayland` | yes | `libpipewire-0.3-dev`, `libei-dev`, `libdbus-1-dev` (auto-detected via `pkg-config`) | GNOME, KDE Plasma, Hyprland, Sway, headless `gnome-shell --wayland --headless` |
-| `audio` | yes | Runtime `libopus` + `pw-record` / `pw-play` (or `parec` / `pacat`) | 48 kHz Opus stereo downlink (4+2 RS-FEC) and mono microphone uplink |
-
-When Wayland C development headers are absent on an X11-only host, the default build automatically compiles without Wayland C bindings rather than failing. You can also opt in explicitly:
+### Build Dependencies (Debian / Ubuntu)
 
 ```bash
-# Full build (X11 + Wayland + audio)
-cargo build --release
+# Required
+sudo apt-get install -y pkg-config clang libavcodec-dev libavutil-dev libswscale-dev
 
-# Minimal X11-only build (zero Wayland/D-Bus headers)
+# Optional: Wayland capture and libei input
+sudo apt-get install -y libpipewire-0.3-dev libei-dev libdbus-1-dev
+```
+
+### Runtime Dependencies (Optional)
+
+```bash
+# Desktop audio / microphone uplink and terminal QR codes
+sudo apt-get install -y libopus0 pipewire-audio qrencode
+```
+
+## Building
+
+```bash
+git clone https://github.com/gegenbild/stream-host-linux.git
+cd stream-host-linux
+cargo build --release
+```
+
+The binary is built at `target/release/stream-host-linux`.
+
+### Cargo Features
+
+All features are enabled by default. On X11-only hosts without Wayland development headers, the default build automatically skips Wayland C bindings.
+
+| Feature | Default | Description |
+| --- | --- | --- |
+| `x11` | Yes | Pure-Rust X11 backend (`x11rb`) |
+| `wayland` | Yes | Wayland PipeWire + `libei` backend (`xdg-desktop-portal` & Mutter) |
+| `audio` | Yes | PipeWire / PulseAudio Opus audio downlink and microphone uplink |
+
+```bash
+# X11-only build
 cargo build --release --no-default-features --features x11,audio
 
 # Wayland-only build
 cargo build --release --no-default-features --features wayland,audio
 ```
 
-### Build Dependencies (Debian / Ubuntu)
+## Quick Start
+
+### 1. Start the Server
 
 ```bash
-# Encoder headers (always required)
-sudo apt-get install -y pkg-config clang libavcodec-dev libavutil-dev libswscale-dev
-
-# Optional: Wayland capture + libei input
-sudo apt-get install -y libpipewire-0.3-dev libei-dev libdbus-1-dev
-
-# Optional: runtime audio & terminal QR codes
-sudo apt-get install -y libopus0 pipewire-audio qrencode
+# Auto-detect display backend (Wayland when WAYLAND_DISPLAY is active, else X11 :0)
+# and video encoder (VA-API -> NVENC -> software)
+stream-host-linux serve --bind 0.0.0.0:47990
 ```
 
-## Protocol & Media Highlights
+Common options for `serve`:
 
-- **QUIC v1 (`quinn`)**: `sunshine-pair/1` (P-256 single-use invite enrollment) and `sunshine-stream/1` (cold 1-RTT `PROOF_FIRST` and 0-RTT `HELLO_FIRST` admission).
-- **Zero-subprocess video pipeline**: In-process `libavcodec` (`NVENC` / `VA-API` / `libx264` / `libx265`) with decoupled sender pacing, RS-FEC (`0..=25%`), and RTT/CWND/loss-driven adaptive bitrate control.
-- **Separate cursor stream**: Negotiates `EXT_CURSOR` (`0x0334`) on both X11 (`XFixes`) and Wayland (`SPA_META_Cursor`).
-- **Seamless stream replacement**: Supports `PREPARE_REPLACEMENT` / `COMMIT_REPLACEMENT` for live resolution and frame-rate switching without dropping the QUIC connection.
-
-## Usage
-
-### 1. Start the Host
-
-```bash
-# Auto-detect display server (Wayland if WAYLAND_DISPLAY is active, else X11 :0)
-# and best available encoder (VA-API -> NVENC -> software)
-stream-host-linux serve --bind 0.0.0.0:47990 --backend auto --encoder auto
-
-# Explicitly select headless GNOME Mutter + NVENC
-stream-host-linux serve --bind 0.0.0.0:47990 --backend mutter --encoder nvenc
-
-# Explicitly select X11 :0 + VA-API
-stream-host-linux serve --bind 0.0.0.0:47990 --backend x11 --display :0 --encoder vaapi
-```
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--bind <ADDR>` | `0.0.0.0:47990` | UDP listen address |
+| `--backend <MODE>` | `auto` | `auto`, `x11`, `wayland`, `mutter`, or `portal` |
+| `--display <DISPLAY>` | `:0` | X11 `DISPLAY` (used by `--backend x11`) |
+| `--encoder <ENC>` | `auto` | `auto`, `vaapi`, `nvenc`, or `software` |
+| `--name <NAME>` | system hostname | Host display name shown to clients |
+| `--fec <PCT>` | `15` | Initial video RS-FEC parity percentage (`0..=25`) |
+| `--no-audio` | `false` | Disable desktop audio and microphone uplink |
+| `--no-mode-switch` | `false` | Disable automatic XRandR resolution switching |
+| `--state-dir <DIR>` | `~/.local/state/stream-host` | Directory for host identity, TLS keys, and paired clients |
 
 ### 2. Pair a Client
 
 ```bash
-# Print sunshine://pair/v1/... URI and render a terminal QR code (requires qrencode)
-stream-host-linux invite --host 192.168.1.50 --port 47990 --qr
-
-# Manage enrolled clients
-stream-host-linux info
-stream-host-linux list
-stream-host-linux revoke <principal-uuid>
+# Print a single-use sunshine://pair/v1/... URI and terminal QR code
+stream-host-linux invite --host <HOST_IP_OR_DOMAIN> --port 47990 --qr
 ```
 
-Host identity, self-signed TLS credentials, and enrolled client records live under `~/.local/state/stream-host` (override with `--state-dir`).
+Scan the QR code or paste the URI into your client. Invitations expire after 300 seconds by default (configurable via `--ttl`, read-only access via `--view-only`).
 
-### 3. Systemd User Units (Including Headless GPU Wayland)
+### 3. Manage Enrolled Clients
 
-Ready-to-use user units are provided in [`contrib/systemd/`](contrib/systemd/):
+```bash
+stream-host-linux info
+stream-host-linux list
+stream-host-linux revoke <PRINCIPAL_UUID>
+```
 
-- `contrib/systemd/stream-host-linux.service`: runs `stream-host-linux serve` inside the user session.
-- `contrib/systemd/headless-gnome-wayland.service`: runs a headless GNOME Wayland virtual monitor (`2560x1600@60`) backed by Mutter without a physical display attached.
+## Running as a systemd User Service
 
-On headless NVIDIA systems, ensure `nvidia-drm.modeset=1` is active (for example via `/etc/modprobe.d/`) and your user belongs to the `video` and `render` groups so Mutter renders on the hardware GPU rather than falling back to `llvmpipe`.
+Sample unit files are provided in [`contrib/systemd/`](contrib/systemd/):
+
+```bash
+install -Dm755 target/release/stream-host-linux ~/.local/bin/stream-host-linux
+install -Dm644 contrib/systemd/stream-host-linux.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now stream-host-linux.service
+```
+
+For headless servers running a GPU-accelerated virtual GNOME Wayland desktop, see [`docs/headless-wayland.md`](docs/headless-wayland.md).
+
+## Architecture
+
+The project is organized as a Cargo workspace with decoupled crates so display backends, encoding, audio, and protocol layers can be reused independently:
+
+| Crate | Responsibility |
+| --- | --- |
+| `sh-types` | Core traits (`HostBackend`, `InputSink`), frame mailbox, HID-to-evdev mapping, and cursor wire encoding |
+| `sh-encode` | In-process `libavcodec` encoder (`NVENC`, `VA-API`, software) and congestion-aware bitrate controller |
+| `sh-audio` | PipeWire / PulseAudio 48 kHz Opus audio downlink (4+2 RS-FEC) and microphone uplink |
+| `sh-backend-x11` | Pure-Rust X11 capture, XRandR mode control, XTest input, and XFixes cursor tracking |
+| `sh-backend-wayland` | Modular Wayland PipeWire capture, `libei` input, and D-Bus session negotiation (Portal & Mutter) |
+| `sh-server` | Backend-agnostic QUIC v1 server, pairing store, control RPCs, and video/audio pipeline |
+
+See [`docs/architecture.md`](docs/architecture.md) for crate boundaries, C module layout, and implementing custom backends.
 
 ## License
 
